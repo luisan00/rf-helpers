@@ -137,6 +137,59 @@ def _cmd_envelope(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pairs(items: list | None, what: str) -> dict:
+    """KEY=VALUE arguments as a dict; a gain without a name is the overall gain."""
+    out = {}
+    for item in items or []:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            out[k.strip()] = v.strip()
+        elif what == "gain":
+            out[""] = item.strip()
+        else:
+            raise ValueError("--%s takes KEY=VALUE, not %r" % (what, item))
+    return out
+
+
+def _cmd_devices(args: argparse.Namespace) -> int:
+    from .capture import devices, public
+    found = devices()
+    for i, d in enumerate(found):
+        shown = d if args.all else public(d)
+        print("%d: %s" % (i, ", ".join("%s=%s" % kv for kv in sorted(shown.items()))))
+    if not found:
+        print("no device found", file=sys.stderr)
+    return 0
+
+
+def _cmd_capture(args: argparse.Namespace) -> int:
+    from .capture import Capture, Settings
+    gains = {k: _number(v) for k, v in _pairs(args.gain, "gain").items()}
+    st = Settings(device=args.device, frequency=args.freq, rate=args.rate,
+                  channel=args.channel, gains=gains, bandwidth=args.bandwidth,
+                  antenna=args.antenna, settings=_pairs(args.setting, "setting"))
+    cap = Capture(st)
+    meter = _Meter("capture")
+    stopped = False
+    try:
+        cap.record(args.base, args.seconds, progress=meter if args.seconds else None,
+                   description=args.description, force=args.force)
+    except KeyboardInterrupt:
+        stopped = True              # the recording is kept, as far as it got
+    finally:
+        meter.close()
+    if cap.meta_path is None:
+        return 1
+    rec = Recording.open(cap.meta_path)
+    s = cap.status()
+    print(cap.meta_path)
+    print("%d samples (%.3f s)%s, %d overflows, %d places with samples lost, integrity %s"
+          % (rec.num_samples, rec.num_samples / rec.sample_rate,
+             ", stopped with Ctrl+C" if stopped else "", s.overflows, rec.gaps,
+             _integrity(rec)), file=sys.stderr)
+    return 0
+
+
 def _detection_args(s: argparse.ArgumentParser) -> None:
     s.add_argument("recording", help="any file name of the recording, or its base")
     s.add_argument("--channel", type=_number, help="channel frequency, moved to 0 Hz")
@@ -165,6 +218,31 @@ def _parser() -> argparse.ArgumentParser:
     s = sub.add_parser("info", help="summary of a recording")
     s.add_argument("recording", help="any file name of the recording, or its base")
     s.set_defaults(func=_cmd_info)
+
+    s = sub.add_parser("devices", help="the SDRs that SoapySDR finds")
+    s.add_argument("--all", action="store_true",
+                   help="also the fields that identify each unit, such as its serial")
+    s.set_defaults(func=_cmd_devices)
+
+    s = sub.add_parser("capture", help="record from an SDR through SoapySDR to SigMF")
+    s.add_argument("base", help="the recording is <base>.sigmf-data and <base>.sigmf-meta")
+    s.add_argument("--device", required=True,
+                   help="SoapySDR device arguments, such as driver=hackrf")
+    s.add_argument("--freq", type=_number, required=True, help="center frequency")
+    s.add_argument("--rate", type=_number, required=True, help="sample rate")
+    s.add_argument("--seconds", type=float,
+                   help="how long to record (without it, until Ctrl+C)")
+    s.add_argument("--gain", action="append", metavar="NAME=DB",
+                   help="a gain by name (repeat it), or the overall gain without a name")
+    s.add_argument("--bandwidth", type=_number, help="filter bandwidth of the SDR")
+    s.add_argument("--antenna", help="antenna port")
+    s.add_argument("--channel", type=int, default=0, help="channel of the SDR (default 0)")
+    s.add_argument("--setting", action="append", metavar="KEY=VALUE",
+                   help="device setting (repeat it). Antenna port power stays off unless "
+                   "given here")
+    s.add_argument("--description", help="free text for core:description")
+    s.add_argument("--force", action="store_true", help="replace an existing recording")
+    s.set_defaults(func=_cmd_capture)
 
     s = sub.add_parser("import-hackrf", help="describe a hackrf_transfer file as a SigMF "
                        "recording, without copying it")
@@ -204,7 +282,7 @@ def main(argv: list | None = None) -> int:
     except KeyboardInterrupt:
         print("rfh: interrupted", file=sys.stderr)
         return 130
-    except (SigMFError, ValueError, OSError) as e:
+    except (SigMFError, ValueError, OSError, RuntimeError) as e:
         print("rfh: %s" % e, file=sys.stderr)
         return 1
 

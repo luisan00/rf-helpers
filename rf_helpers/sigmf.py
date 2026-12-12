@@ -7,7 +7,9 @@ Only what the tools need:
 - conforming datasets (<base>.sigmf-data) and Non-Conforming Datasets, whose file is
   named by core:dataset (used to describe raw files of other tools without copying them);
 - capture segments, where core:global_index marks samples lost between the SDR and the
-  file: the recording is split into gapless runs and no measurement may cross a gap;
+  file: the recording is split into gapless runs and no measurement may cross a gap. A
+  segment marked rfh:discontinuity also starts a new run: samples were lost there but
+  the SDR could not tell how many (an overflow without hardware time);
 - annotations.
 
 Samples are returned as complex64, scaled so that full scale is 1.0. The full scale of
@@ -197,6 +199,7 @@ class Recording:
     def _runs(self, caps: list) -> list:
         """Join contiguous capture segments into runs, split them where samples were lost."""
         runs: list = []
+        self._gaps = 0
         for i, c in enumerate(caps):
             start = int(c["core:sample_start"])
             end = int(caps[i + 1]["core:sample_start"]) if i + 1 < len(caps) else self.num_samples
@@ -207,8 +210,10 @@ class Recording:
             freq = c.get("core:frequency")
             freq = None if freq is None else float(freq)
             prev = runs[-1] if runs else None
-            if (prev is not None and prev.end == start and prev.frequency == freq
-                    and gstart - prev.global_start == start - prev.start):
+            lost = prev is not None and (bool(c.get("rfh:discontinuity"))
+                                         or gstart - prev.global_start != start - prev.start)
+            self._gaps += lost
+            if prev is not None and prev.end == start and prev.frequency == freq and not lost:
                 runs[-1] = Run(prev.start, end, prev.global_start, prev.frequency, prev.datetime)
             else:
                 runs.append(Run(start, end, gstart, freq, c.get("core:datetime")))
@@ -216,12 +221,8 @@ class Recording:
 
     @property
     def gaps(self) -> int:
-        """Number of places where samples were lost (runs that do not follow the previous)."""
-        n = 0
-        for a, b in zip(self.runs, self.runs[1:]):
-            if b.global_start - a.global_start != b.start - a.start:
-                n += 1
-        return n
+        """Number of places where samples were lost."""
+        return self._gaps
 
     def global_index(self, index: float) -> float:
         """Index in the sample stream of the SDR of a (fractional) index of the file."""
