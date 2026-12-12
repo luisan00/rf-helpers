@@ -37,7 +37,7 @@ class Base(unittest.TestCase):
 class TestGap(Base):
     def check(self, rate, h, tol_us, **kw):
         res, end, start = self.measure(rate, h, **kw)
-        self.assertEqual(len(res.exchanges), 1, dict(res.skipped))
+        self.assertEqual(len(res.exchanges), 1, res.skipped)
         x = res.exchanges[0]
         self.assertTrue(x.anchored)
         self.assertEqual((x.frame.length, x.ack.length), (kw.get("frame_octets", 30), 7))
@@ -93,9 +93,12 @@ class TestSenderClock(Base):
 
 class TestRules(Base):
     def test_wrong_preamble_length(self):
-        res, _, _ = self.measure(200e3, 1.0, n_ack=12)
-        self.assertEqual(res.exchanges, [])
-        self.assertEqual(res.skipped["Ack preamble not as long as given"], 1)
+        for given, real in ((4, 5), (12, 5), (5, 8), (4, 8)):
+            res, _, _ = self.measure(200e3, 1.0, n_ack=given, ack_preamble=real)
+            self.assertEqual(res.exchanges, [])
+            self.assertEqual([s.why for s in res.skipped],
+                             ["Ack preamble of %d octets, not the %d given" % (real, given)])
+            self.assertAlmostEqual(res.skipped[0].start, 1000e-6 * FS, delta=2)
 
     def test_noise_under_one_step(self):
         """With little gain most of the samples of the noise are the same."""
@@ -108,7 +111,7 @@ class TestRules(Base):
 
     def test_too_far_apart(self):
         res, _, _ = self.measure(200e3, 1.0, gap_us=4000.0)
-        self.assertEqual((res.exchanges, sum(res.skipped.values())), ([], 0))
+        self.assertEqual((res.exchanges, res.skipped), ([], []))
 
     def test_not_across_lost_samples(self):
         """With samples lost between frame and Ack, the gap is not measured."""
@@ -126,7 +129,7 @@ class TestRules(Base):
         p = ack.Params(CH, 200e3, 1.0, 5, sfd=0x7A0E)
         res = ack.measure(Recording.open(self.base), p)
         self.assertEqual(res.exchanges, [])
-        self.assertEqual(res.skipped["frame not decoded"], 1)
+        self.assertEqual([s.why for s in res.skipped], ["frame not decoded"])
 
 
 class TestCli(Base):

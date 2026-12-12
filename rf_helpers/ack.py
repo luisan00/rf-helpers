@@ -20,7 +20,6 @@ be late by the symbols lost while the transmitter ramps up.
 from __future__ import annotations
 
 import math
-from collections import Counter
 from dataclasses import dataclass, field
 
 from . import bursts
@@ -64,9 +63,17 @@ class Exchange:
 
 
 @dataclass
+class Skipped:
+    """A burst and a shorter one after it, as a frame and its Ack, that are not measured."""
+
+    start: float              # leading edge of the first one, a fractional sample index
+    why: str
+
+
+@dataclass
 class Result:
     exchanges: list
-    skipped: Counter = field(default_factory=Counter)
+    skipped: list = field(default_factory=list)
     floors_dbfs: list = field(default_factory=list)
 
 
@@ -76,37 +83,42 @@ def measure(rec: Recording, p: Params, progress: Progress | None = None) -> Resu
     bp = bursts.Params(channel=p.channel, bandwidth=2 * (mode.deviation + mode.symbol_rate))
     found, floors = bursts.detect(rec, bp, progress)
     fs = rec.sample_rate
-    res = Result([], Counter(), floors)
+    res = Result([], [], floors)
     discs: dict = {}
+
+    def skip(why: str) -> None:
+        res.skipped.append(Skipped(b1.start, why))
+
     for b1, b2 in zip(found, found[1:]):
         gap = (b2.start - b1.end) / fs * 1e6
         if b1.run != b2.run or not p.min_gap_us <= gap <= p.max_gap_us \
                 or b2.length >= b1.length:
             continue
         if b1.truncated or b2.truncated:
-            res.skipped["cut by the start or end of a run"] += 1
+            skip("cut by the start or end of a run")
             continue
         if b1.run not in discs:
             discs[b1.run] = Discriminator(Channel(rec, rec.runs[b1.run], p.channel), mode)
         dm = discs[b1.run]
         frame = decode(dm, b1.start, p.max_preamble_octets, p.sfd)
         if frame is None:
-            res.skipped["frame not decoded"] += 1
+            skip("frame not decoded")
             continue
         n_ack = p.ack_preamble_octets
-        ack = decode(dm, b2.start, n_ack + 2 if n_ack else p.max_preamble_octets, p.sfd)
+        ack = decode(dm, b2.start, max(p.max_preamble_octets, n_ack or 0), p.sfd)
         if ack is None:
-            res.skipped["Ack not decoded"] += 1
+            skip("Ack not decoded")
             continue
         ppm = frame.carrier_hz / p.channel * 1e6 if p.sender_clock else 0.0
         if math.isnan(ppm):
-            res.skipped["preamble of the frame too short for its clock"] += 1
+            skip("preamble of the frame too short for its clock")
             continue
         end = end_of_frame(dm, frame, ppm)
         if n_ack:
             start = ack.sfd - 8 * n_ack * dm.T
             if abs(ack.grid.first - start) > ANCHOR_SLACK * dm.T:
-                res.skipped["Ack preamble not as long as given"] += 1
+                seen = (ack.sfd - ack.grid.first) / dm.T / 8
+                skip("Ack preamble of %d octets, not the %d given" % (round(seen), n_ack))
                 continue
         else:
             start = ack.grid.first

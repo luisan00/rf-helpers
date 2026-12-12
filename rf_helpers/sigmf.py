@@ -277,6 +277,30 @@ class Recording:
             return f.read(count * size)
 
 
+class ArrayRecording:
+    """Samples held in memory with the interface of a Recording: one gapless run, for
+    samples that come from another program."""
+
+    def __init__(self, x: np.ndarray, sample_rate: float, frequency: float | None = None,
+                 datetime: str | None = None):
+        self.x = np.asarray(x).astype(np.complex64, copy=False)
+        self.sample_rate = float(sample_rate)
+        self.num_samples = len(self.x)
+        self.datatype = "cf32_le"
+        self.full_scale = 1.0
+        self.integrity = None
+        self.gaps = 0
+        freq = None if frequency is None else float(frequency)
+        self.runs = [Run(0, self.num_samples, 0, freq, datetime)] if self.num_samples else []
+
+    def read(self, start: int, count: int) -> np.ndarray:
+        start = max(0, int(start))
+        return self.x[start:start + max(0, int(count))].copy()
+
+    def global_index(self, index: float) -> float:
+        return index
+
+
 def convert(rec: Recording, base: str, start: int = 0, end: int | None = None,
             force: bool = False) -> str:
     """Write samples [start, end) of a recording as a conforming SigMF recording, <base>

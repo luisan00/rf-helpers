@@ -8,6 +8,7 @@ import csv
 import os
 import statistics
 import sys
+from collections import Counter
 
 import numpy as np
 
@@ -207,14 +208,118 @@ def _cmd_capture(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ack_params(args: argparse.Namespace, channel: float):
+    from . import ack as _ack
+    return _ack.Params(channel=channel, symbol_rate=args.symbol_rate,
+                       mod_index=args.mod_index, ack_preamble_octets=args.ack_preamble_octets,
+                       max_preamble_octets=args.max_preamble_octets, sfd=int(args.sfd, 0),
+                       min_gap_us=args.min_gap_us, max_gap_us=args.max_gap_us,
+                       sender_clock=not args.no_sender_clock, aifs_us=args.aifs_us)
+
+
+_ACK_COLUMNS = ["frame_s", "frame_length", "frame_fcs", "sender_ppm", "ack_length", "gap_us",
+                "from_aifs_us", "anchored", "run"]
+
+
+def _ack_row(x, frame_s: float, aifs_us: float) -> list:
+    return ["%.9f" % frame_s, x.frame.length, 16 if x.frame.fcs_16 else 32,
+            "%.2f" % x.sender_ppm, x.ack.length, "%.3f" % x.gap_us,
+            "%+.3f" % (x.gap_us - aifs_us), int(x.anchored), x.run]
+
+
+def _ack_summary(gaps: list, aifs_us: float) -> str:
+    mid = statistics.median(gaps)
+    return ("last symbol to first Ack symbol median %.1f us (min %.1f, max %.1f), %+.1f us "
+            "from AIFS" % (mid, min(gaps), max(gaps), mid - aifs_us))
+
+
+def _print_skipped(skipped: Counter) -> None:
+    for why, n in sorted(skipped.items()):
+        print("skipped, %s: %d" % (why, n), file=sys.stderr)
+
+
+def _cmd_listen(args: argparse.Namespace) -> int:
+    from .listen import PAUSE_S, AckStream, Recorder, Source
+    channel = args.freq if args.channel is None else args.channel
+    p = _ack_params(args, channel)
+    src = Source(args.port, args.type, block=int(args.rate / 50))         # 20 ms
+    print("listening on UDP port %d for %s samples at %g MS/s, channel %.6f MHz"
+          % (src.port, args.type, args.rate / 1e6, channel / 1e6), file=sys.stderr)
+    w = csv.writer(sys.stdout, lineterminator="\n")
+    w.writerow(_ACK_COLUMNS)
+    sys.stdout.flush()
+    gaps: list = []
+    status = sys.stderr.isatty() and not sys.stdout.isatty()
+
+    def show(x, index: int) -> None:
+        gaps.append(x.gap_us)
+        w.writerow(_ack_row(x, (index + x.frame.sfd) / args.rate, p.aifs_us))
+        sys.stdout.flush()
+        if status:
+            print("\r%d exchanges, last %.1f us " % (len(gaps), x.gap_us), end="",
+                  file=sys.stderr, flush=True)
+
+    stream = AckStream(args.rate, args.freq, p, show, after_s=args.window_ms / 1e3)
+    n = quiet = dropped = skipped = cuts = 0
+    warned = False
+    rec = None
+    try:
+        if args.record:
+            rec = Recorder(args.record, src, args.rate, args.freq, args.force)
+        for b in src.blocks():
+            if b is None:
+                quiet += 1
+                if not n and quiet == round(3 / PAUSE_S):
+                    print("no samples yet. In SDR++: module iq_exporter, protocol UDP, port %d, "
+                          "Start, and play the source" % src.port, file=sys.stderr)
+                continue
+            dropped, skipped, cuts = dropped + b.dropped, skipped + b.skipped, cuts + b.cut
+            if rec is not None:
+                rec.write(b)
+            x = src.complex(b.raw)
+            stream.feed(x, b.index, b.cut)
+            n += len(x)
+            if not warned and not gaps and sum(stream.skipped.values()) >= 5:
+                print("no exchanges yet", file=sys.stderr)
+                _print_skipped(stream.skipped)
+                warned = True
+            if args.seconds is not None and b.index + len(x) >= args.seconds * args.rate:
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        src.close()
+        if rec is not None:
+            rec.close()
+    stream.finish()
+    if status and gaps:
+        print(file=sys.stderr)
+    if gaps:
+        print("%d exchanges in %.1f s of samples, %s"
+              % (len(gaps), n / args.rate, _ack_summary(gaps, p.aifs_us)), file=sys.stderr)
+    elif n:
+        print("no exchanges in %.1f s of samples%s" % (n / args.rate, "" if stream.skipped else
+              " (are the rate and the sample type right, and the channel at the centre?)"),
+              file=sys.stderr)
+    else:
+        print("no samples received", file=sys.stderr)
+    _print_skipped(stream.skipped)
+    why = [text % value for text, value in (
+        ("lost on the way %.3f s (larger packets help)", dropped / args.rate),
+        ("skipped %.3f s (they come faster than they are measured)", skipped / args.rate),
+        ("stopped %d times", cuts)) if value]
+    if why:
+        print("samples missing, not crossed by any measurement: %s" % ", ".join(why),
+              file=sys.stderr)
+    if rec is not None:
+        print("recorded %s" % rec.meta_path, file=sys.stderr)
+    return 0
+
+
 def _cmd_ack(args: argparse.Namespace) -> int:
     from . import ack as _ack
     rec = Recording.open(args.recording)
-    p = _ack.Params(channel=args.channel, symbol_rate=args.symbol_rate,
-                    mod_index=args.mod_index, ack_preamble_octets=args.ack_preamble_octets,
-                    max_preamble_octets=args.max_preamble_octets, sfd=int(args.sfd, 0),
-                    min_gap_us=args.min_gap_us, max_gap_us=args.max_gap_us,
-                    sender_clock=not args.no_sender_clock, aifs_us=args.aifs_us)
+    p = _ack_params(args, args.channel)
     meter = _Meter("ack")
     try:
         res = _ack.measure(rec, p, meter)
@@ -222,23 +327,15 @@ def _cmd_ack(args: argparse.Namespace) -> int:
         meter.close()
     fs = rec.sample_rate
     w = csv.writer(sys.stdout, lineterminator="\n")
-    w.writerow(["frame_s", "frame_length", "frame_fcs", "sender_ppm", "ack_length", "gap_us",
-                "from_aifs_us", "anchored", "run"])
+    w.writerow(_ACK_COLUMNS)
     for x in res.exchanges:
-        w.writerow(["%.9f" % (rec.global_index(x.frame.sfd) / fs), x.frame.length,
-                    16 if x.frame.fcs_16 else 32, "%.2f" % x.sender_ppm, x.ack.length,
-                    "%.3f" % x.gap_us, "%+.3f" % (x.gap_us - p.aifs_us), int(x.anchored),
-                    x.run])
-    gaps = sorted(x.gap_us for x in res.exchanges)
+        w.writerow(_ack_row(x, rec.global_index(x.frame.sfd) / fs, p.aifs_us))
+    gaps = [x.gap_us for x in res.exchanges]
     if gaps:
-        mid = statistics.median(gaps)
-        print("%d exchanges, last symbol to first Ack symbol median %.1f us (min %.1f, max "
-              "%.1f), %+.1f us from AIFS" % (len(gaps), mid, gaps[0], gaps[-1],
-                                             mid - p.aifs_us), file=sys.stderr)
+        print("%d exchanges, %s" % (len(gaps), _ack_summary(gaps, p.aifs_us)), file=sys.stderr)
     else:
         print("no exchanges", file=sys.stderr)
-    for why, n in sorted(res.skipped.items()):
-        print("skipped, %s: %d" % (why, n), file=sys.stderr)
+    _print_skipped(Counter(s.why for s in res.skipped))
     if not p.ack_preamble_octets:
         print("without --ack-preamble-octets the Ack starts at the first preamble symbol "
               "seen, which can be late", file=sys.stderr)
@@ -392,6 +489,27 @@ def _cmd_gui(args: argparse.Namespace) -> int:
     return gui.run()
 
 
+def _ack_args(s: argparse.ArgumentParser) -> None:
+    """The options of the Ack measurement."""
+    s.add_argument("--symbol-rate", type=_number, required=True, help="symbols per second")
+    s.add_argument("--mod-index", type=float, required=True, help="modulation index")
+    s.add_argument("--ack-preamble-octets", type=int,
+                   help="preamble of the Ack on the air, in octets (0x55 each); anchors its "
+                   "first symbol on its SFD, which is exact")
+    s.add_argument("--max-preamble-octets", type=int, default=32,
+                   help="longest preamble of a frame to search (default 32)")
+    s.add_argument("--sfd", default="0x904E", help="SFD as sent (default 0x904E, uncoded)")
+    s.add_argument("--min-gap-us", type=float, default=200.0,
+                   help="shortest gap between frame and Ack envelopes (default 200 us)")
+    s.add_argument("--max-gap-us", type=float, default=3000.0,
+                   help="longest gap between frame and Ack envelopes (default 3000 us)")
+    s.add_argument("--no-sender-clock", action="store_true",
+                   help="count the frame with the nominal symbol period, not the one of "
+                   "its sender")
+    s.add_argument("--aifs-us", type=float, default=1000.0,
+                   help="AIFS to compare with (default 1000 us, SUN PHYs)")
+
+
 def _detection_args(s: argparse.ArgumentParser) -> None:
     s.add_argument("recording", help="any file name of the recording, or its base")
     s.add_argument("--channel", type=_number, help="channel frequency, moved to 0 Hz")
@@ -488,24 +606,27 @@ def _parser() -> argparse.ArgumentParser:
                        "symbol of each frame to the first symbol of its Ack, as CSV")
     s.add_argument("recording", help="any file name of the recording, or its base")
     s.add_argument("--channel", type=_number, required=True, help="channel frequency")
-    s.add_argument("--symbol-rate", type=_number, required=True, help="symbols per second")
-    s.add_argument("--mod-index", type=float, required=True, help="modulation index")
-    s.add_argument("--ack-preamble-octets", type=int,
-                   help="preamble of the Ack on the air, in octets (0x55 each); anchors its "
-                   "first symbol on its SFD, which is exact")
-    s.add_argument("--max-preamble-octets", type=int, default=32,
-                   help="longest preamble of a frame to search (default 32)")
-    s.add_argument("--sfd", default="0x904E", help="SFD as sent (default 0x904E, uncoded)")
-    s.add_argument("--min-gap-us", type=float, default=200.0,
-                   help="shortest gap between frame and Ack envelopes (default 200 us)")
-    s.add_argument("--max-gap-us", type=float, default=3000.0,
-                   help="longest gap between frame and Ack envelopes (default 3000 us)")
-    s.add_argument("--no-sender-clock", action="store_true",
-                   help="count the frame with the nominal symbol period, not the one of "
-                   "its sender")
-    s.add_argument("--aifs-us", type=float, default=1000.0,
-                   help="AIFS to compare with (default 1000 us, SUN PHYs)")
+    _ack_args(s)
     s.set_defaults(func=_cmd_ack)
+
+    s = sub.add_parser("listen", help="Ack timing live, on the samples that another program "
+                       "sends over UDP (SDR++ with its IQ exporter), as CSV")
+    s.add_argument("--rate", type=_number, required=True,
+                   help="sample rate (in SDR++, the samplerate of the VFO)")
+    s.add_argument("--freq", type=_number, required=True,
+                   help="frequency at the centre of the samples (in the VFO mode, the channel)")
+    s.add_argument("--channel", type=_number, help="channel frequency (default --freq)")
+    s.add_argument("--port", type=int, default=1234, help="UDP port (default 1234)")
+    s.add_argument("--type", default="int16", choices=("int8", "int16", "float32"),
+                   help="sample type (default int16)")
+    s.add_argument("--seconds", type=float, help="how long to listen (default until Ctrl+C)")
+    s.add_argument("--window-ms", type=float, default=60.0,
+                   help="time kept after each step, for the longest frame and its Ack "
+                   "(default 60 ms)")
+    s.add_argument("--record", metavar="BASE", help="also write what is received to SigMF")
+    s.add_argument("--force", action="store_true", help="replace an existing recording")
+    _ack_args(s)
+    s.set_defaults(func=_cmd_listen)
 
     s = sub.add_parser("csma", help="delay from the end of each busy window to the next frame "
                        "of a device under CSMA-CA, as CSV")

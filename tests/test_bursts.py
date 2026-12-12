@@ -8,7 +8,7 @@ import unittest
 import numpy as np
 
 from rf_helpers import bursts
-from rf_helpers.sigmf import Recording
+from rf_helpers.sigmf import ArrayRecording, Recording
 
 from .synth import scene, write
 
@@ -153,6 +153,19 @@ class TestRules(Base):
         self.assertEqual(len(one), len(many))
         self.assertTrue(np.allclose([(b.start, b.end) for b in one],
                                     [(b.start, b.end) for b in many], rtol=0, atol=1e-6))
+
+
+class TestArray(Base):
+    def test_same_as_the_file(self):
+        """Samples held in memory give the same bursts as the recording they come from."""
+        x, _ = scene(4e6, 865.725e6, 865.225e6, 8e-3, TestEdges.SUB_GHZ)
+        write(self.base, x, 4e6, 865.725e6, datatype="cf32_le")
+        rec = Recording.open(self.base)
+        arr = ArrayRecording(rec.read(0, rec.num_samples), 4e6, 865.725e6)
+        p = bursts.Params(channel=865.225e6, bandwidth=600e3)
+        a, b = bursts.detect(rec, p)[0], bursts.detect(arr, p)[0]
+        self.assertEqual(len(a), 3)
+        self.assertEqual([(x.start, x.end) for x in a], [(x.start, x.end) for x in b])
 
 
 class TestGaps(Base):

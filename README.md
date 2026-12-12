@@ -26,6 +26,7 @@ rf_helpers/
   plot.py       figuras de la envolvente, del ACK y del backoff
   live.py       espectro, cascada y envolvente de lo que llega en vivo
   gui.py        ventana en vivo con pyqtgraph
+  listen.py     medida del ACK en vivo con las muestras de otro programa, como SDR++
   progress.py   progreso y cancelación
   cli.py        la orden rfh
 tests/          pruebas con señales sintéticas de tiempos conocidos
@@ -58,6 +59,7 @@ rfh plot-envelope <grabación>    figura de la envolvente con el ruido y el umbr
 rfh plot-ack <csv> ...           figura del ACK, una columna por CSV de rfh ack
 rfh plot-csma <csv> ...          histograma del retardo por CSV de rfh csma, y el modelo
 rfh gui                          ventana en vivo con espectro, cascada, envolvente y grabación
+rfh listen ...                   tiempo del ACK en vivo con las muestras que manda SDR++, en CSV
 ```
 
 `rfh <orden> --help` explica cada una. Así se midió el ACK de RIOT-OS/RIOT#23216 en el canal 5, con la HackRF sintonizada 500 kHz por encima
@@ -74,6 +76,23 @@ Y el backoff de RIOT-OS/RIOT#23285, con otra radio ocupando el canal en ventanas
 rfh csma backoff --channel 2450M --bandwidth 2.5M --frame-us 680:710 --frame-min-db 30
 rfh csma-model --max-be 5 --k-us 1777 --window-us 5000 10000 20000
 ```
+
+## Con SDR++
+
+[SDR++](https://github.com/AlexandreRouma/SDRPlusPlus) enseña el espectro y la cascada, y `rfh listen` mide el ACK con las muestras que le manda dentro del mismo ordenador (solo en Linux)
+
+1. En `Module Manager` se añade un módulo de tipo `iq_exporter`, que aparece al final del menú
+2. En ese módulo se elige Mode VFO, Samplerate 2.0 MS/s, Protocol UDP y Packet size 32768 Bytes, y se pulsa Start
+3. Con la fuente en marcha se selecciona el VFO del módulo con un clic en su banda y se escribe la frecuencia del canal sobre los dígitos de arriba
+4. En un terminal se lanza la medida
+
+```
+rfh listen --rate 2M --freq 865.225M --symbol-rate 200k --mod-index 1 --ack-preamble-octets 5
+```
+
+Las muestras que faltan entre SDR++ y `rfh listen` se cuentan y ninguna medida las cruza. Las que pierda SDR++ antes de mandarlas no se pueden saber, así que para un resultado definitivo es mejor `rfh capture` y `rfh ack`
+
+Para ver en SDR++ una grabación ya hecha, `rfh convert ack ack --wav` escribe un WAV para su fuente File. SDR++ puede reproducirlo más deprisa que en tiempo real, y entonces `rfh listen` se salta trozos
 
 ## Licencia
 
