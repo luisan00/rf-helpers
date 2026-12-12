@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import statistics
 import sys
 
 from . import __version__
@@ -190,6 +191,45 @@ def _cmd_capture(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ack(args: argparse.Namespace) -> int:
+    from . import ack as _ack
+    rec = Recording.open(args.recording)
+    p = _ack.Params(channel=args.channel, symbol_rate=args.symbol_rate,
+                    mod_index=args.mod_index, ack_preamble_octets=args.ack_preamble_octets,
+                    max_preamble_octets=args.max_preamble_octets, sfd=int(args.sfd, 0),
+                    min_gap_us=args.min_gap_us, max_gap_us=args.max_gap_us,
+                    sender_clock=not args.no_sender_clock, aifs_us=args.aifs_us)
+    meter = _Meter("ack")
+    try:
+        res = _ack.measure(rec, p, meter)
+    finally:
+        meter.close()
+    fs = rec.sample_rate
+    w = csv.writer(sys.stdout, lineterminator="\n")
+    w.writerow(["frame_s", "frame_length", "frame_fcs", "sender_ppm", "ack_length", "gap_us",
+                "from_aifs_us", "anchored", "run"])
+    for x in res.exchanges:
+        w.writerow(["%.9f" % (rec.global_index(x.frame.sfd) / fs), x.frame.length,
+                    16 if x.frame.fcs_16 else 32, "%.2f" % x.sender_ppm, x.ack.length,
+                    "%.3f" % x.gap_us, "%+.3f" % (x.gap_us - p.aifs_us), int(x.anchored),
+                    x.run])
+    gaps = sorted(x.gap_us for x in res.exchanges)
+    if gaps:
+        mid = statistics.median(gaps)
+        print("%d exchanges, last symbol to first Ack symbol median %.1f us (min %.1f, max "
+              "%.1f), %+.1f us from AIFS" % (len(gaps), mid, gaps[0], gaps[-1],
+                                             mid - p.aifs_us), file=sys.stderr)
+    else:
+        print("no exchanges", file=sys.stderr)
+    for why, n in sorted(res.skipped.items()):
+        print("skipped, %s: %d" % (why, n), file=sys.stderr)
+    if not p.ack_preamble_octets:
+        print("without --ack-preamble-octets the Ack starts at the first preamble symbol "
+              "seen, which can be late", file=sys.stderr)
+    print("integrity %s" % _integrity(rec), file=sys.stderr)
+    return 0
+
+
 def _detection_args(s: argparse.ArgumentParser) -> None:
     s.add_argument("recording", help="any file name of the recording, or its base")
     s.add_argument("--channel", type=_number, help="channel frequency, moved to 0 Hz")
@@ -270,6 +310,29 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--points", type=int, help="at most this many points (the highest "
                    "value of the bins each one covers)")
     s.set_defaults(func=_cmd_envelope)
+
+    s = sub.add_parser("ack", help="Ack timing of SUN FSK (MR-FSK) exchanges, from the last "
+                       "symbol of each frame to the first symbol of its Ack, as CSV")
+    s.add_argument("recording", help="any file name of the recording, or its base")
+    s.add_argument("--channel", type=_number, required=True, help="channel frequency")
+    s.add_argument("--symbol-rate", type=_number, required=True, help="symbols per second")
+    s.add_argument("--mod-index", type=float, required=True, help="modulation index")
+    s.add_argument("--ack-preamble-octets", type=int,
+                   help="preamble of the Ack on the air, in octets (0x55 each); anchors its "
+                   "first symbol on its SFD, which is exact")
+    s.add_argument("--max-preamble-octets", type=int, default=32,
+                   help="longest preamble of a frame to search (default 32)")
+    s.add_argument("--sfd", default="0x904E", help="SFD as sent (default 0x904E, uncoded)")
+    s.add_argument("--min-gap-us", type=float, default=200.0,
+                   help="shortest gap between frame and Ack envelopes (default 200 us)")
+    s.add_argument("--max-gap-us", type=float, default=3000.0,
+                   help="longest gap between frame and Ack envelopes (default 3000 us)")
+    s.add_argument("--no-sender-clock", action="store_true",
+                   help="count the frame with the nominal symbol period, not the one of "
+                   "its sender")
+    s.add_argument("--aifs-us", type=float, default=1000.0,
+                   help="AIFS to compare with (default 1000 us, SUN PHYs)")
+    s.set_defaults(func=_cmd_ack)
     return ap
 
 

@@ -29,10 +29,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .channel import Channel
 from .progress import Progress, report
 from .sigmf import Recording, Run
-
-DC_SAMPLES = 1 << 20                   # the DC offset is the mean of the first ones of a run
 
 
 @dataclass
@@ -88,23 +87,12 @@ class Envelope:
 
 
 class _Chain:
-    """DC removal, channel shift and boxcar low-pass of the samples of one run."""
+    """The channel of one run through a boxcar low-pass, as power."""
 
     def __init__(self, rec: Recording, run: Run, p: Params):
-        self.rec, self.run = rec, run
-        self.fs = rec.sample_rate
-        self.shift = 0.0
-        if p.channel is not None:
-            if run.frequency is None:
-                raise ValueError("the recording does not give its center frequency, "
-                                 "so the channel cannot be found")
-            self.shift = p.channel - run.frequency
-            if abs(self.shift) >= self.fs / 2:
-                raise ValueError("the channel is %.0f Hz from the center frequency, outside "
-                                 "the +-%.0f Hz of the recording" % (self.shift, self.fs / 2))
+        self.channel = Channel(rec, run, p.channel)
+        self.run, self.fs = run, rec.sample_rate
         self.boxcar = max(1, int(round(self.fs / p.bandwidth))) if p.bandwidth else 1
-        first = rec.read(run.start, min(len(run), DC_SAMPLES))
-        self.dc = np.complex64(first.mean()) if len(first) else np.complex64(0)
 
     def power(self, idx: int, count: int, boxcar: int | None = None) -> np.ndarray:
         """Power of samples [idx, idx + count) of the run after the chain.
@@ -115,15 +103,8 @@ class _Chain:
         L = boxcar or self.boxcar
         idx = max(self.run.start, int(idx))
         count = max(0, min(int(count), self.run.end - idx))
-        h = min(L - 1, idx - self.run.start)
-        x = self.rec.read(idx - h, count + h) - self.dc
-        if self.shift:
-            n = np.arange(idx - h - self.run.start, idx - self.run.start + count,
-                          dtype=np.float64)
-            x *= np.exp(-2j * np.pi * (self.shift / self.fs) * n).astype(np.complex64)
+        x = self.channel.samples(idx - (L - 1), count + L - 1)
         if L > 1:
-            if L - 1 > h:
-                x = np.concatenate((np.zeros(L - 1 - h, np.complex64), x))
             c = np.concatenate(([0], np.cumsum(x, dtype=np.complex128)))
             x = (c[L:] - c[:-L]) / L
         return (x.real ** 2 + x.imag ** 2).astype(np.float32)
