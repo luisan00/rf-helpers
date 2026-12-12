@@ -24,6 +24,8 @@ rf_helpers/
   ack.py        tiempo del ACK
   csma.py       backoff de CSMA-CA y modelo de 6.3.2.1
   plot.py       figuras de la envolvente, del ACK y del backoff
+  live.py       espectro, cascada y envolvente de lo que llega en vivo
+  gui.py        ventana en vivo con pyqtgraph
   progress.py   progreso y cancelación
   cli.py        la orden rfh
 tests/          pruebas con señales sintéticas de tiempos conocidos
@@ -39,7 +41,7 @@ tests/          pruebas con señales sintéticas de tiempos conocidos
 
 ## Órdenes
 
-Necesita Python 3.10 o más y numpy. Para capturar hace falta además el enlace de Python de SoapySDR (`python3-soapysdr` en Debian y Ubuntu), y para las figuras matplotlib (`pip install .[plot]`). `pip install .` instala la orden `rfh`
+Necesita Python 3.10 o más y numpy. Para capturar hace falta además el enlace de Python de SoapySDR (`python3-soapysdr` en Debian y Ubuntu), para las figuras matplotlib (`pip install .[plot]`) y para la ventana pyqtgraph con PyQt6 (`python3-pyqt6` y `pyqt6-dev-tools` en Debian y Ubuntu, y `pip install .[gui]`). `pip install .` instala la orden `rfh`
 
 ```
 rfh devices                      SDR que ve SoapySDR, sin números de serie
@@ -54,6 +56,7 @@ rfh csma-model ...               probabilidad de abandonar y ajuste del modelo
 rfh plot-envelope <grabación>    figura de la envolvente con el ruido y el umbral
 rfh plot-ack <csv> ...           figura del ACK, una columna por CSV de rfh ack
 rfh plot-csma <csv> ...          histograma del retardo por CSV de rfh csma, y el modelo
+rfh gui                          ventana en vivo con espectro, cascada, envolvente y grabación
 ```
 
 `rfh <orden> --help` explica cada una. Así se midió el ACK de RIOT-OS/RIOT#23216 en el canal 5, con la HackRF sintonizada 500 kHz por encima

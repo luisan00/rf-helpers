@@ -13,6 +13,8 @@ dependencies = ["numpy>=1.22"]
 
 [project.optional-dependencies]
 plot = ["matplotlib"]
+gui = ["pyqtgraph"]
+test = ["sigmf"]
 
 [project.scripts]
 rfh = "rf_helpers.cli:main"

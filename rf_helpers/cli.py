@@ -374,6 +374,11 @@ def _cmd_plot_csma(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_gui(args: argparse.Namespace) -> int:
+    from . import gui
+    return gui.run()
+
+
 def _detection_args(s: argparse.ArgumentParser) -> None:
     s.add_argument("recording", help="any file name of the recording, or its base")
     s.add_argument("--channel", type=_number, help="channel frequency, moved to 0 Hz")
@@ -553,6 +558,10 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--k-us", type=float, help="constant of the model (see rfh csma-model)")
     s.add_argument("--title", help="title of the figure")
     s.set_defaults(func=_cmd_plot_csma)
+
+    s = sub.add_parser("gui", help="live window: spectrum, waterfall, envelope and recording "
+                       "(needs pyqtgraph and a Qt binding)")
+    s.set_defaults(func=_cmd_gui)
     return ap
 
 

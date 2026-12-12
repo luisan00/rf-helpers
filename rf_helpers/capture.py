@@ -68,6 +68,35 @@ def devices(module=None) -> list:
     return [{k: str(v) for k, v in dict(d).items()} for d in S.Device.enumerate()]
 
 
+def describe(device: str, channel: int = 0, module=None) -> dict:
+    """What a device offers for receiving on a channel, to build controls: driver and
+    hardware names, gains with (min, max, step), sample rates, bandwidths, the frequency
+    range, antennas and whether it has hardware time. The device is opened and closed."""
+    S = module or soapy()
+    RX = S.SOAPY_SDR_RX
+    dev = S.Device(device)
+    try:
+        gains = {}
+        for name in dev.listGains(RX, channel):
+            r = dev.getGainRange(RX, channel, name)
+            gains[str(name)] = (float(r.minimum()), float(r.maximum()), float(r.step()))
+        ranges = dev.getFrequencyRange(RX, channel)
+        freq = [(float(r.minimum()), float(r.maximum())) for r in ranges]
+        return {
+            "driver": str(dev.getDriverKey()),
+            "hardware": str(dev.getHardwareKey()),
+            "gains": gains,
+            "rates": [float(v) for v in dev.listSampleRates(RX, channel)],
+            "bandwidths": [float(v) for v in dev.listBandwidths(RX, channel)],
+            "frequency": (min(f[0] for f in freq), max(f[1] for f in freq)) if freq else None,
+            "antennas": [str(a) for a in dev.listAntennas(RX, channel)],
+            "hardware_time": bool(dev.hasHardwareTime()),
+        }
+    finally:
+        if hasattr(dev, "close"):
+            dev.close()
+
+
 def public(device: dict) -> dict:
     """A device description without the fields that identify the unit."""
     return {k: v for k, v in device.items()
@@ -116,10 +145,11 @@ class Capture:
 
     # control from another thread (a graphical interface)
 
-    def start(self, base: str, seconds: float | None = None,
+    def start(self, base: str | None, seconds: float | None = None,
               on_block: BlockCallback | None = None, description: str | None = None,
               force: bool = False) -> None:
-        """record() in a thread; status() and wait() tell how and when it ends."""
+        """record() in a thread; status() and wait() tell how and when it ends. With base
+        None nothing is written, the blocks only go to on_block (a live view)."""
         if self._thread is not None and self._thread.is_alive():
             raise RuntimeError("already recording")
         self._stop.clear()
@@ -163,11 +193,16 @@ class Capture:
         self._stop.clear()
         return self._record(base, seconds, progress, on_block, description, force)
 
-    def _record(self, base: str, seconds: float | None, progress: Progress | None,
-                on_block: BlockCallback | None, description: str | None, force: bool) -> str:
-        data_path, meta_path = base + DATA_EXT, base + META_EXT
-        if not force and (os.path.exists(data_path) or os.path.exists(meta_path)):
-            raise FileExistsError("%s exists (use force to replace it)" % base)
+    def _record(self, base: str | None, seconds: float | None, progress: Progress | None,
+                on_block: BlockCallback | None, description: str | None,
+                force: bool) -> str | None:
+        """The loop of record() and start(). Without base nothing is written: the blocks
+        only go to on_block (a live view) and None is returned."""
+        data_path = meta_path = None
+        if base is not None:
+            data_path, meta_path = base + DATA_EXT, base + META_EXT
+            if not force and (os.path.exists(data_path) or os.path.exists(meta_path)):
+                raise FileExistsError("%s exists (use force to replace it)" % base)
         S = self._module or soapy()
         st = self.settings
         RX, ch = S.SOAPY_SDR_RX, st.channel
@@ -183,12 +218,16 @@ class Capture:
             hw_time = bool(dev.hasHardwareTime())
             hw = "%s (SoapySDR driver %s)" % (dev.getHardwareKey(), dev.getDriverKey())
             recorder = "rf-helpers %s with SoapySDR %s" % (__version__, S.getLibVersion())
-            meta = new_meta(datatype, rate, frequency=freq, description=description, hw=hw,
-                            recorder=recorder)
+            if base is not None:
+                meta = new_meta(datatype, rate, frequency=freq, description=description,
+                                hw=hw, recorder=recorder)
+            else:                 # a live view only: the loop still needs somewhere to note
+                meta = new_meta(datatype, rate, frequency=freq)
             total = None if seconds is None else int(round(seconds * rate))
             stream = dev.setupStream(RX, fmt, [ch])
             buf = np.empty(2 * int(dev.getStreamMTU(stream)), comp)
-            out = open(data_path, "wb")
+            if data_path is not None:
+                out = open(data_path, "wb")
             dev.activateStream(stream)
             meta["captures"][0]["core:datetime"] = utc_now()
             timed = self._loop(S, dev, stream, buf, out, meta, rate, freq, full, total,
@@ -206,7 +245,7 @@ class Capture:
                     dev.closeStream(stream)
             if out is not None:
                 out.close()
-            if meta is not None:
+            if meta is not None and meta_path is not None:
                 g = meta["global"]
                 g.setdefault("rfh:integrity", INTEGRITY_OVERFLOWS)
                 g.setdefault("rfh:overflows", self.status().overflows)
@@ -285,7 +324,8 @@ class Capture:
                                  "core:frequency": freq, "rfh:discontinuity": True})
                     pending = False
             block = buf[:2 * k]
-            block.astype(block.dtype.newbyteorder("<"), copy=False).tofile(out)
+            if out is not None:
+                block.astype(block.dtype.newbyteorder("<"), copy=False).tofile(out)
             if on_block is not None:
                 on_block(n, _complex(block, full))
             n += k

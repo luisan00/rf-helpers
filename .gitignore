@@ -3,3 +3,7 @@ __pycache__/
 build/
 dist/
 .venv/
+# recordings, they do not belong in the repo
+*.sigmf-data
+*.sigmf-meta
+*.iq

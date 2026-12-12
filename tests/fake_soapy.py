@@ -4,6 +4,8 @@ overflows, lost samples, timeouts and errors where a test asks for them."""
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 
 
@@ -15,6 +17,20 @@ class _Result:
 class _ArgInfo:
     def __init__(self, key: str, value: str, kind: int):
         self.key, self.value, self.type = key, value, kind
+
+
+class _Range:
+    def __init__(self, lo: float, hi: float, step: float = 0.0):
+        self.lo, self.hi, self.st = lo, hi, step
+
+    def minimum(self):
+        return self.lo
+
+    def maximum(self):
+        return self.hi
+
+    def step(self):
+        return self.st
 
 
 class FakeSoapy:
@@ -29,9 +45,10 @@ class FakeSoapy:
     SERIAL = "0123456789abcdef"
 
     def __init__(self, x: np.ndarray, *, formats=("CS8", "CS16", "CF32"), hw_time=False,
-                 mtu=300, events=None):
+                 mtu=300, events=None, endless=False):
         """x: what the SDR sees, full scale 1. events: read number (from 1) ->
-        ("overflow", samples lost) | ("timeout",) | ("error",)."""
+        ("overflow", samples lost) | ("timeout",) | ("error",). endless: x repeats
+        forever, delivered at the pace of the sample rate, as a real radio."""
         self.x = np.asarray(x, np.complex128)
         self.events = dict(events or {})
         self.log: list = []
@@ -92,6 +109,21 @@ class FakeSoapy:
             def listGains(self, d, ch):
                 return list(self.gains)
 
+            def getGainRange(self, d, ch, name):
+                return {"LNA": _Range(0, 40, 8), "VGA": _Range(0, 62, 2)}[name]
+
+            def listSampleRates(self, d, ch):
+                return [1e6, 2e6, 4e6]
+
+            def listBandwidths(self, d, ch):
+                return [1.75e6, 2.5e6]
+
+            def getFrequencyRange(self, d, ch):
+                return [_Range(1e6, 6e9)]
+
+            def listAntennas(self, d, ch):
+                return ["RX"]
+
             def setGain(self, d, ch, *args):
                 if len(args) == 2:
                     self.gains[args[0]] = args[1]
@@ -143,10 +175,15 @@ class FakeSoapy:
                     return _Result(fake.SOAPY_SDR_TIMEOUT)
                 if ev and ev[0] == "error":
                     return _Result(fake.SOAPY_SDR_STREAM_ERROR)
-                k = min(n, len(fake.x) - self.pos)
-                if k <= 0:
-                    return _Result(fake.SOAPY_SDR_TIMEOUT)
-                seg = fake.x[self.pos:self.pos + k]
+                if endless:
+                    time.sleep(n / self.rate)
+                    idx = (self.pos + np.arange(n)) % len(fake.x)
+                    seg, k = fake.x[idx], n
+                else:
+                    k = min(n, len(fake.x) - self.pos)
+                    if k <= 0:
+                        return _Result(fake.SOAPY_SDR_TIMEOUT)
+                    seg = fake.x[self.pos:self.pos + k]
                 buf = buffs[0]
                 if self.fmt == "CS8":
                     iq = np.empty(2 * k)
