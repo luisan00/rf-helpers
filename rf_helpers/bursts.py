@@ -93,6 +93,9 @@ class _Chain:
         self.channel = Channel(rec, run, p.channel)
         self.run, self.fs = run, rec.sample_rate
         self.boxcar = max(1, int(round(self.fs / p.bandwidth))) if p.bandwidth else 1
+        # power that rounding to integers leaves after the boxcar
+        step = 0.0 if rec.datatype.startswith("cf") else 1 / rec.full_scale
+        self.rounding = step ** 2 / 6 / self.boxcar
 
     def power(self, idx: int, count: int, boxcar: int | None = None) -> np.ndarray:
         """Power of samples [idx, idx + count) of the run after the chain.
@@ -149,23 +152,28 @@ def _smooth(env: np.ndarray, avg: int) -> np.ndarray:
     return np.convolve(env, np.ones(avg) / avg, mode="same") if avg > 1 else env
 
 
-def _floor(sm: np.ndarray, p: Params, avg: int) -> float:
+def _floor(sm: np.ndarray, p: Params, avg: int, rounding: float) -> float:
     """Noise floor of a smoothed envelope, as power.
 
     A low percentile gives a first estimate that holds even when the channel is busy most
     of the time. The bins above the threshold over it, and their neighbors, are taken out,
     and the floor is the median of the rest: the noise alone.
+
+    With little gain the noise is under one step of the converter. Most samples are equal
+    then, and the few that are not would stand out as bursts, so the floor is never taken
+    below the power of the rounding.
     """
     if p.floor_dbfs is not None:
         return 10 ** (p.floor_dbfs / 10)
+    least = max(rounding, 1e-20)
     if not len(sm):
-        return 1e-20
-    first = max(float(np.percentile(sm, p.floor_percentile)), 1e-20)
+        return least
+    first = max(float(np.percentile(sm, p.floor_percentile)), least)
     busy = sm > first * 10 ** (p.threshold_db / 10)
     if busy.any():
         busy = np.convolve(busy, np.ones(2 * avg + 1), mode="same") > 0
     quiet = sm[~busy]
-    return max(float(np.median(quiet)), 1e-20) if len(quiet) else first
+    return max(float(np.median(quiet)), least) if len(quiet) else first
 
 
 def _spans(on: np.ndarray) -> list:
@@ -267,7 +275,7 @@ def detect(rec: Recording, p: Params | None = None,
         if not len(env):
             floors.append(float("nan"))
             continue
-        floor = _floor(_smooth(env, z.avg), p, z.avg)
+        floor = _floor(_smooth(env, z.avg), p, z.avg, chain.rounding)
         floors.append(10 * math.log10(floor))
         bursts.extend(_run_bursts(chain, p, z, env, r, floor))
     report(progress, total, total)
@@ -300,7 +308,7 @@ def envelope(rec: Recording, p: Params | None = None, run: int = 0,
     if floor_dbfs is not None:
         floor = 10 ** (floor_dbfs / 10)
     else:
-        floor = _floor(sm, p, z.avg)
+        floor = _floor(sm, p, z.avg, chain.rounding)
     k = 1
     if points and len(sm) > points:
         k = -(-len(sm) // int(points))

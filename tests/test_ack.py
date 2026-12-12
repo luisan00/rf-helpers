@@ -8,6 +8,8 @@ import os
 import tempfile
 import unittest
 
+import numpy as np
+
 from rf_helpers import ack
 from rf_helpers.cli import main
 from rf_helpers.sigmf import Recording
@@ -94,6 +96,15 @@ class TestRules(Base):
         res, _, _ = self.measure(200e3, 1.0, n_ack=12)
         self.assertEqual(res.exchanges, [])
         self.assertEqual(res.skipped["Ack preamble not as long as given"], 1)
+
+    def test_noise_under_one_step(self):
+        """With little gain most of the samples of the noise are the same."""
+        res, _, _ = self.measure(200e3, 1.0, noise=0.25 / 128 * 2 ** 0.5, start_us=20e3,
+                                 tail_us=20e3)
+        x = Recording.open(self.base).read(0, int(19e-3 * FS))
+        self.assertGreater(np.mean(x == 0), 0.8)
+        self.assertEqual(len(res.exchanges), 1, res.skipped)
+        self.assertAlmostEqual(res.exchanges[0].gap_us, 1000.0, delta=0.2)
 
     def test_too_far_apart(self):
         res, _, _ = self.measure(200e3, 1.0, gap_us=4000.0)

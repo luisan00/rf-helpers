@@ -79,6 +79,20 @@ class TestEdges(Base):
         self.assertLessEqual(abs(found[0].end - (e - r / 2 - 0.5)), 1.0)
 
 
+class TestLittleGain(Base):
+    def test_floor(self):
+        """Noise under one step of the converter: the floor is the rounding, not zero."""
+        spec = [(1.0e-3, 2.0e-3), (4.3e-3, 0.8e-3)]
+        for datatype, step, amp in (("ci8", 1 / 128, 0.5), ("ci16_le", 1 / 32768, 0.01)):
+            x, truth = scene(4e6, 865.725e6, 865.225e6, 8e-3, spec, amp=amp, dc=0,
+                             noise=0.25 * step * 2 ** 0.5)
+            write(self.base, x, 4e6, 865.725e6, datatype=datatype)
+            p = bursts.Params(channel=865.225e6, bandwidth=600e3)
+            found, floors = bursts.detect(Recording.open(self.base), p)
+            self.assertEdges(found, truth, 0.6)
+            self.assertAlmostEqual(floors[0], 10 * np.log10(step ** 2 / 6 / 7), delta=1.0)
+
+
 class TestRules(Base):
     def detect(self, spec, total=6e-3, **kw):
         x, truth = scene(4e6, 865.725e6, 865.225e6, total, spec)
