@@ -22,6 +22,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import struct
 from dataclasses import dataclass
 from typing import Iterator
 
@@ -265,3 +266,105 @@ class Recording:
         if not any(e.get("name") == EXTENSION["name"] for e in exts):
             exts.append(dict(EXTENSION))
         write_meta(self.meta_path, self.meta)
+
+    def raw(self, start: int, count: int) -> bytes:
+        """The stored bytes of count samples from index start, as they are in the file."""
+        size = 2 * self._comp.itemsize
+        start = max(0, int(start))
+        count = max(0, min(int(count), self.num_samples - start))
+        with open(self.data_path, "rb") as f:
+            f.seek(start * size)
+            return f.read(count * size)
+
+
+def convert(rec: Recording, base: str, start: int = 0, end: int | None = None,
+            force: bool = False) -> str:
+    """Write samples [start, end) of a recording as a conforming SigMF recording, <base>
+    .sigmf-data and .sigmf-meta, and return the path of the metadata.
+
+    The samples are copied as they are, without converting them, and the metadata of the
+    original is kept (gaps, frequencies, annotations inside the range), with the sample
+    indexes moved to the new start. A recording described in place (a raw file of another
+    program) becomes one that any SigMF reader can open.
+    """
+    start = max(0, int(start))
+    end = rec.num_samples if end is None else min(int(end), rec.num_samples)
+    if end <= start:
+        raise ValueError("the range has no samples")
+    data_path, meta_path = base + DATA_EXT, base + META_EXT
+    if not force and (os.path.exists(data_path) or os.path.exists(meta_path)):
+        raise FileExistsError("%s exists (use force to replace it)" % base)
+    if os.path.abspath(data_path) == os.path.abspath(rec.data_path):
+        raise ValueError("the copy cannot replace its own original")
+    meta = json.loads(json.dumps(rec.meta))            # a deep copy
+    g = meta["global"]
+    for key in ("core:dataset", "core:trailing_bytes", "core:metadata_only"):
+        g.pop(key, None)
+    caps = sorted(meta.get("captures") or [{"core:sample_start": 0}],
+                  key=lambda c: c["core:sample_start"])
+    new_caps = []
+    for i, c in enumerate(caps):
+        s = int(c["core:sample_start"])
+        e = int(caps[i + 1]["core:sample_start"]) if i + 1 < len(caps) else rec.num_samples
+        if e <= start or s >= end:
+            continue
+        c = dict(c)
+        c.pop("core:header_bytes", None)
+        shift = max(s, start) - s
+        c["core:global_index"] = int(c.get("core:global_index", s)) + shift
+        c["core:sample_start"] = max(s, start) - start
+        if shift:                                      # its time is of the old first sample
+            c.pop("core:datetime", None)
+        new_caps.append(c)
+    meta["captures"] = new_caps
+    anns = []
+    for a in meta.get("annotations", []):
+        s = int(a["core:sample_start"])
+        n = int(a.get("core:sample_count", 0))
+        if s + n > start and s < end:
+            a = dict(a)
+            a["core:sample_start"] = max(s, start) - start
+            if "core:sample_count" in a:
+                a["core:sample_count"] = min(s + n, end) - max(s, start)
+            anns.append(a)
+    meta["annotations"] = anns
+    with open(data_path, "wb") as f:
+        for idx in range(start, end, 1 << 22):
+            f.write(rec.raw(idx, min(1 << 22, end - idx)))
+    write_meta(meta_path, meta)
+    return meta_path
+
+
+def export_wav(rec: Recording, base: str, start: int = 0, end: int | None = None,
+               force: bool = False) -> str:
+    """Write samples [start, end) as a 16-bit stereo WAV (I left, Q right) that the file
+    source of SDR++ plays, named <base>_<center frequency>Hz.wav because SDR++ takes the
+    frequency from the name. Returns the path. The WAV has no place for gaps: a piece with
+    lost samples is refused."""
+    start = max(0, int(start))
+    end = rec.num_samples if end is None else min(int(end), rec.num_samples)
+    inside = [r for r in rec.runs if r.end > start and r.start < end]
+    if not inside:
+        raise ValueError("the range has no samples")
+    if len(inside) > 1:
+        raise ValueError("the piece has %d places with samples lost, choose one without gaps"
+                         % (len(inside) - 1))
+    if inside[0].frequency is None:
+        raise ValueError("the recording does not give its center frequency")
+    n = end - start
+    if 4 * n + 44 >= 1 << 32:
+        raise ValueError("a WAV cannot hold more than 4 GiB, choose a shorter piece")
+    path = "%s_%dHz.wav" % (base, int(round(inside[0].frequency)))
+    if not force and os.path.exists(path):
+        raise FileExistsError("%s exists (use force to replace it)" % path)
+    rate = int(round(rec.sample_rate))
+    head = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + 4 * n, b"WAVE", b"fmt ", 16, 1, 2,
+                       rate, 4 * rate, 4, 16, b"data", 4 * n)
+    with open(path, "wb") as f:
+        f.write(head)
+        for idx in range(start, end, 1 << 21):
+            x = rec.read(idx, min(1 << 21, end - idx))
+            iq = np.empty(2 * len(x), np.float32)
+            iq[0::2], iq[1::2] = x.real, x.imag
+            np.clip(np.round(iq * 32768), -32768, 32767).astype("<i2").tofile(f)
+    return path

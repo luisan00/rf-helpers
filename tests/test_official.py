@@ -9,7 +9,7 @@ import unittest
 import numpy as np
 
 from rf_helpers.hackrf import import_raw
-from rf_helpers.sigmf import Recording
+from rf_helpers.sigmf import Recording, convert
 
 from .synth import scene, write
 
@@ -44,6 +44,14 @@ class TestOfficial(unittest.TestCase):
             ours = Recording.open(base).read(0, 100)
             self.assertTrue(np.allclose(f.read_samples(0, 100), ours, atol=1e-6), dt)
             self.assertEqual([c.get("core:global_index") for c in f.get_captures()], [0, 5000])
+
+    def test_converted_piece(self):
+        iq = os.path.join(self.dir, "raw.iq")
+        np.arange(-50, 50, dtype=np.int8).tofile(iq)
+        import_raw(iq, 4e6, 865.725e6)
+        f = self.open(convert(Recording.open(iq), os.path.join(self.dir, "piece"), 10, 40))
+        self.assertEqual(f.sample_count, 30)
+        self.assertTrue(np.allclose(f.read_samples(0, 30), Recording.open(iq).read(10, 30)))
 
     def test_hackrf_import(self):
         iq = os.path.join(self.dir, "raw.iq")

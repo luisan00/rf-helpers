@@ -81,6 +81,19 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_convert(args: argparse.Namespace) -> int:
+    from .sigmf import convert, export_wav
+    rec = Recording.open(args.recording)
+    fs = rec.sample_rate
+    start = 0 if args.start is None else int(round(args.start * fs))
+    end = None if args.end is None else int(round(args.end * fs))
+    if args.wav:
+        print(export_wav(rec, args.out, start, end, args.force))
+    else:
+        print(convert(rec, args.out, start, end, args.force))
+    return 0
+
+
 def _cmd_import_hackrf(args: argparse.Namespace) -> int:
     path = import_raw(args.iq, args.rate, args.freq, datetime=args.datetime,
                       description=args.description, hw=args.hw, force=args.force)
@@ -443,6 +456,17 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--hw", default="HackRF", help="text for core:hw (default HackRF)")
     s.add_argument("--force", action="store_true", help="replace an existing metadata file")
     s.set_defaults(func=_cmd_import_hackrf)
+
+    s = sub.add_parser("convert", help="copy a recording, or a piece of it, as a conforming "
+                       "SigMF recording that any SigMF program opens, or as a WAV for SDR++")
+    s.add_argument("recording", help="any file name of the recording, or its base")
+    s.add_argument("out", help="the copy is <out>.sigmf-data and <out>.sigmf-meta")
+    s.add_argument("--start", type=float, help="from this time of the file, in seconds")
+    s.add_argument("--end", type=float, help="up to this time of the file, in seconds")
+    s.add_argument("--wav", action="store_true", help="a 16-bit WAV that the file source of "
+                   "SDR++ plays, <out>_<frequency>Hz.wav, instead of SigMF")
+    s.add_argument("--force", action="store_true", help="replace an existing copy")
+    s.set_defaults(func=_cmd_convert)
 
     s = sub.add_parser("bursts", help="find the bursts (frames) of a recording, as CSV")
     _detection_args(s)

@@ -5,12 +5,13 @@ import json
 import os
 import tempfile
 import unittest
+import wave
 
 import numpy as np
 
 from rf_helpers.hackrf import import_raw
-from rf_helpers.sigmf import (INTEGRITY_UNCHECKED, Recording, SigMFError, find_meta,
-                              new_meta, write_meta)
+from rf_helpers.sigmf import (INTEGRITY_UNCHECKED, Recording, SigMFError, convert,
+                              export_wav, find_meta, new_meta, write_meta)
 
 from .synth import write
 
@@ -188,6 +189,103 @@ class TestHackRF(unittest.TestCase):
             f.write(b"\0")
         with self.assertRaises(SigMFError):
             import_raw(self.iq, 4e6, 865.725e6)
+
+
+class TestConvert(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_raw_file_becomes_conforming(self):
+        iq = os.path.join(self.dir, "raw.iq")
+        raw = np.arange(-100, 100, dtype=np.int8)
+        raw.tofile(iq)
+        import_raw(iq, 4e6, 865.725e6, datetime="2026-12-12T10:00:00Z")
+        out = os.path.join(self.dir, "copy")
+        meta = convert(Recording.open(iq), out)
+        self.assertEqual(meta, out + ".sigmf-meta")
+        self.assertTrue(np.array_equal(np.fromfile(out + ".sigmf-data", np.int8), raw))
+        rec = Recording.open(out)
+        self.assertNotIn("core:dataset", rec.meta["global"])
+        self.assertEqual(rec.runs[0].datetime, "2026-12-12T10:00:00Z")
+        self.assertTrue(np.array_equal(rec.read(0, 100), Recording.open(iq).read(0, 100)))
+        with self.assertRaises(FileExistsError):
+            convert(Recording.open(iq), out)
+
+    def test_piece_keeps_gaps_and_annotations(self):
+        base = os.path.join(self.dir, "rec")
+        x = np.exp(2j * np.pi * np.random.default_rng(1).uniform(0, 1, 3000))
+        caps = [{"core:sample_start": 0, "core:global_index": 0, "core:frequency": 868e6,
+                 "core:datetime": "2026-12-12T10:00:00Z"},
+                {"core:sample_start": 1000, "core:global_index": 1500,
+                 "core:frequency": 868e6}]
+        write(base, x, 1e6, 868e6, captures=caps)
+        rec = Recording.open(base)
+        rec.replace_annotations("tool", [{"core:sample_start": 100, "core:sample_count": 50},
+                                         {"core:sample_start": 1200, "core:sample_count": 100},
+                                         {"core:sample_start": 1980, "core:sample_count": 50}])
+        out = os.path.join(self.dir, "piece")
+        convert(Recording.open(base), out, 500, 2000)
+        got = Recording.open(out)
+        self.assertEqual(got.num_samples, 1500)
+        self.assertEqual([(r.start, r.end, r.global_start) for r in got.runs],
+                         [(0, 500, 500), (500, 1500, 1500)])
+        self.assertIsNone(got.runs[0].datetime)           # it was the time of sample 0
+        self.assertTrue(np.allclose(got.read(0, 1500), rec.read(500, 1500)))
+        anns = [(a["core:sample_start"], a["core:sample_count"]) for a in got.annotations]
+        self.assertEqual(anns, [(700, 100), (1480, 20)])
+
+    def test_bad_range(self):
+        base = os.path.join(self.dir, "rec")
+        write(base, np.zeros(10, complex), 1e6, 868e6)
+        with self.assertRaises(ValueError):
+            convert(Recording.open(base), os.path.join(self.dir, "x"), 10, 20)
+        with self.assertRaises(ValueError):
+            convert(Recording.open(base), base, force=True)
+
+
+class TestWav(unittest.TestCase):
+    """The WAV that the file source of SDR++ plays: 44 byte header, 16-bit I and Q."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_export(self):
+        iq = os.path.join(self.dir, "raw.iq")
+        np.arange(-100, 100, dtype=np.int8).tofile(iq)
+        import_raw(iq, 4e6, 865.725e6)
+        path = export_wav(Recording.open(iq), os.path.join(self.dir, "out"), 10, 60)
+        self.assertEqual(path, os.path.join(self.dir, "out_865725000Hz.wav"))
+        with wave.open(path) as w:
+            self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate(),
+                              w.getnframes()), (2, 2, 4_000_000, 50))
+            got = np.frombuffer(w.readframes(50), "<i2")
+        self.assertEqual(os.path.getsize(path), 44 + 4 * 50)
+        want = np.arange(-80, 20, dtype=np.int16) * 256        # int8 as int16, exact
+        self.assertTrue(np.array_equal(got, want))
+
+    def test_refused(self):
+        base = os.path.join(self.dir, "rec")
+        write(base, np.zeros(2000, complex), 1e6, 868e6,
+              captures=[{"core:sample_start": 0, "core:global_index": 0,
+                         "core:frequency": 868e6},
+                        {"core:sample_start": 1000, "core:global_index": 1500,
+                         "core:frequency": 868e6}])
+        rec = Recording.open(base)
+        with self.assertRaises(ValueError):                    # across lost samples
+            export_wav(rec, os.path.join(self.dir, "gap"))
+        path = export_wav(rec, os.path.join(self.dir, "ok"), 1000, 1500)
+        self.assertTrue(path.endswith("ok_868000000Hz.wav"))
+        write(base, np.zeros(10, complex), 1e6, None)
+        with self.assertRaises(ValueError):                    # no frequency for the name
+            export_wav(Recording.open(base), os.path.join(self.dir, "nofreq"))
 
 
 class TestAnnotations(unittest.TestCase):
