@@ -70,3 +70,7 @@ Y el backoff de RIOT-OS/RIOT#23285, con otra radio ocupando el canal en ventanas
 rfh csma backoff --channel 2450M --bandwidth 2.5M --frame-us 680:710 --frame-min-db 30
 rfh csma-model --max-be 5 --k-us 1777 --window-us 5000 10000 20000
 ```
+
+## Licencia
+
+Licenciado bajo los terminos de la [GNU Lesser General Public License (LGPL) version 2.1](LICENSE) tal como fue publicada por la Free Software Foundation (FSF)
