@@ -21,10 +21,10 @@ jobs:
             numpy: "numpy==1.22.*"
             extra: ""
             style: false
-          # the newest, with the official sigmf library for its two tests
+          # the newest, with the official sigmf library and matplotlib for their tests
           - python: "3.14"
             numpy: "numpy"
-            extra: "sigmf flake8"
+            extra: "sigmf matplotlib flake8"
             style: true
     steps:
       - uses: actions/checkout@v7

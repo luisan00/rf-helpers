@@ -118,6 +118,16 @@ def give_up(window_us, bes: list, k_us: float, unit_us: float = UNIT_2450_US,
     return acc / phases
 
 
+def wilson(gave, tries, z: float = 1.96) -> tuple:
+    """Wilson score interval (95 % by default) of the share gave / tries."""
+    g = np.asarray(gave, dtype=float)
+    n = np.asarray(tries, dtype=float)
+    p = g / n
+    centre = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return centre - half, centre + half
+
+
 def fit_k(window_us, gave, tries, bes: list, unit_us: float = UNIT_2450_US,
           k_max_us: float | None = None, step_us: float = 1.0) -> tuple:
     """(k, low, high): the k_us of give_up() of highest likelihood for frames given up out

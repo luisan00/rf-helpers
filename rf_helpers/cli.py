@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import statistics
 import sys
 
@@ -311,6 +312,68 @@ def _cmd_csma_model(args: argparse.Namespace) -> int:
     return 0
 
 
+def _column(path: str, column: str) -> np.ndarray:
+    """The numbers of one column of a CSV written by rfh, empty cells left out."""
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    if rows and column not in rows[0]:
+        raise ValueError("%s has no column %s (is it the output of the right command?)"
+                         % (path, column))
+    return np.array([float(r[column]) for r in rows if r[column] != ""])
+
+
+def _labels(files: list, labels: list | None) -> list:
+    if labels and len(labels) != len(files):
+        raise ValueError("give one --label per file, or none")
+    return labels or [os.path.splitext(os.path.basename(f))[0] for f in files]
+
+
+def _cmd_plot_envelope(args: argparse.Namespace) -> int:
+    from . import plot as _plot
+    rec = Recording.open(args.recording)
+    fs = rec.sample_rate
+    start = None if args.start is None else int(round(args.start * fs))
+    end = None if args.end is None else int(round(args.end * fs))
+    meter = _Meter("envelope")
+    try:
+        env = _bursts.envelope(rec, _params(args), args.run, start, end, args.points,
+                               progress=meter)
+    finally:
+        meter.close()
+    _plot.envelope_figure(env, args.out, args.title)
+    print(args.out)
+    return 0
+
+
+def _cmd_plot_ack(args: argparse.Namespace) -> int:
+    from . import plot as _plot
+    groups = [(lab, _column(f, "from_aifs_us"))
+              for f, lab in zip(args.csv, _labels(args.csv, args.label))]
+    _plot.ack_figure(groups, args.out, args.title, args.aifs_us)
+    print(args.out)
+    return 0
+
+
+def _cmd_plot_csma(args: argparse.Namespace) -> int:
+    from . import csma as _csma
+    from . import plot as _plot
+    names = _labels(args.csv, args.label)
+    groups = [(lab, _column(f, "delay_us")) for f, lab in zip(args.csv, names)]
+    model = []
+    if args.counts:
+        if len(args.max_be or []) != len(args.counts) or args.k_us is None:
+            raise ValueError("--counts needs --k-us and one --max-be per --counts")
+        for f, be, lab in zip(args.counts, args.max_be,
+                              _labels(args.counts, args.model_label)):
+            sched = _csma.be_schedule(args.min_be, be, args.max_backoffs)
+            model.append((lab, _column(f, "window_us"), _column(f, "gave"),
+                          _column(f, "tries"), sched, args.k_us))
+    _plot.csma_figure(groups, args.out, args.title, args.unit_us, tuple(args.be or ()),
+                      model)
+    print(args.out)
+    return 0
+
+
 def _detection_args(s: argparse.ArgumentParser) -> None:
     s.add_argument("recording", help="any file name of the recording, or its base")
     s.add_argument("--channel", type=_number, help="channel frequency, moved to 0 Hz")
@@ -444,6 +507,52 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--fit", help="CSV with window_us, gave and tries: fit k to it")
     s.add_argument("--k-max-us", type=float, help="largest k tried by --fit")
     s.set_defaults(func=_cmd_csma_model)
+
+    s = sub.add_parser("plot-envelope", help="figure of the power envelope of a recording, "
+                       "with its floor and threshold (needs matplotlib)")
+    _detection_args(s)
+    s.add_argument("--out", required=True, help="figure file: png, svg or pdf")
+    s.add_argument("--run", type=int, default=0, help="run of the recording (default 0)")
+    s.add_argument("--start", type=float, help="from this time of the file, in seconds")
+    s.add_argument("--end", type=float, help="up to this time of the file, in seconds")
+    s.add_argument("--points", type=int, default=2000,
+                   help="at most this many points (default 2000)")
+    s.add_argument("--title", help="title of the figure")
+    s.set_defaults(func=_cmd_plot_envelope)
+
+    s = sub.add_parser("plot-ack", help="figure of Ack timing, one column of dots per CSV of "
+                       "rfh ack (needs matplotlib)")
+    s.add_argument("csv", nargs="+", help="outputs of rfh ack")
+    s.add_argument("--out", required=True, help="figure file: png, svg or pdf")
+    s.add_argument("--label", action="append", help="label of each CSV, in order")
+    s.add_argument("--aifs-us", type=float, default=1000.0,
+                   help="AIFS the CSVs were measured against (default 1000 us)")
+    s.add_argument("--title", help="title of the figure")
+    s.set_defaults(func=_cmd_plot_ack)
+
+    s = sub.add_parser("plot-csma", help="figure of the delays after busy windows, one "
+                       "histogram per CSV of rfh csma, and optionally the model "
+                       "(needs matplotlib)")
+    s.add_argument("csv", nargs="+", help="outputs of rfh csma")
+    s.add_argument("--out", required=True, help="figure file: png, svg or pdf")
+    s.add_argument("--label", action="append", help="label of each CSV, in order")
+    s.add_argument("--unit-us", type=float, default=320.0,
+                   help="backoff period (default 320 us, O-QPSK at 2.4 GHz)")
+    s.add_argument("--be", type=int, action="append",
+                   help="draw the limit of this BE, 2^BE periods (repeat it)")
+    s.add_argument("--counts", action="append",
+                   help="CSV with window_us, gave and tries, for the panel of the model "
+                   "(repeat it, in the order of the labels)")
+    s.add_argument("--max-be", type=int, action="append",
+                   help="macMaxBe of each --counts, in order")
+    s.add_argument("--model-label", action="append",
+                   help="label of each --counts, in order (default its file name)")
+    s.add_argument("--min-be", type=int, default=3, help="macMinBe (default 3)")
+    s.add_argument("--max-backoffs", type=int, default=4,
+                   help="macMaxCsmaBackoffs (default 4)")
+    s.add_argument("--k-us", type=float, help="constant of the model (see rfh csma-model)")
+    s.add_argument("--title", help="title of the figure")
+    s.set_defaults(func=_cmd_plot_csma)
     return ap
 
 
