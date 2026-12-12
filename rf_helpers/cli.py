@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+"""The rfh command."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import sys
+
+from . import __version__
+from . import bursts as _bursts
+from .hackrf import import_raw
+from .sigmf import INTEGRITY_OVERFLOWS, INTEGRITY_TIMESTAMPS, Recording, SigMFError
+
+_SUFFIX = {"k": 1e3, "M": 1e6, "G": 1e9}
+
+_INTEGRITY = {
+    INTEGRITY_TIMESTAMPS: "checked with hardware timestamps",
+    INTEGRITY_OVERFLOWS: "only the overflows reported by the driver",
+    "unchecked": "unchecked, lost samples cannot be detected",
+    None: "unknown",
+}
+
+
+def _number(text: str) -> float:
+    """A number, with an optional k, M or G suffix (865.225M)."""
+    text = text.strip()
+    if text and text[-1] in _SUFFIX:
+        return float(text[:-1]) * _SUFFIX[text[-1]]
+    return float(text)
+
+
+class _Meter:
+    """Percentage on stderr while an operation runs, only when stderr is a terminal."""
+
+    def __init__(self, label: str):
+        self.label = label
+        self.on = sys.stderr.isatty()
+        self.last = -1
+
+    def __call__(self, done: int, total: int) -> None:
+        pct = int(100 * done / total) if total else 100
+        if self.on and pct != self.last:
+            self.last = pct
+            print("\r%s %3d %%" % (self.label, pct), end="", file=sys.stderr, flush=True)
+
+    def close(self) -> None:
+        if self.on and self.last >= 0:
+            print("\r%s\r" % (" " * (len(self.label) + 6)), end="", file=sys.stderr, flush=True)
+
+
+def _integrity(rec: Recording) -> str:
+    return _INTEGRITY.get(rec.integrity, rec.integrity)
+
+
+def _cmd_info(args: argparse.Namespace) -> int:
+    rec = Recording.open(args.recording)
+    g = rec.meta["global"]
+    fs = rec.sample_rate
+    print("metadata   %s" % rec.meta_path)
+    print("dataset    %s" % rec.data_path)
+    print("datatype   %s (full scale %g)" % (rec.datatype, rec.full_scale))
+    print("rate       %.6g S/s" % fs)
+    print("samples    %d (%.6f s)" % (rec.num_samples, rec.num_samples / fs))
+    for key, name in (("core:hw", "hardware"), ("core:recorder", "recorder"),
+                      ("core:description", "description")):
+        if key in g:
+            print("%-10s %s" % (name, g[key]))
+    print("integrity  %s" % _integrity(rec))
+    print("runs       %d, %d with samples lost before them" % (len(rec.runs), rec.gaps))
+    for i, r in enumerate(rec.runs):
+        freq = "%.6f MHz" % (r.frequency / 1e6) if r.frequency is not None else "unknown"
+        print("  %d: samples %d-%d (%.6f s), stream index %d, %s%s"
+              % (i, r.start, r.end, len(r) / fs, r.global_start, freq,
+                 ", " + r.datetime if r.datetime else ""))
+    print("annotations %d" % len(rec.annotations))
+    return 0
+
+
+def _cmd_import_hackrf(args: argparse.Namespace) -> int:
+    path = import_raw(args.iq, args.rate, args.freq, datetime=args.datetime,
+                      description=args.description, hw=args.hw, force=args.force)
+    print(path)
+    return 0
+
+
+def _params(args: argparse.Namespace) -> _bursts.Params:
+    return _bursts.Params(channel=args.channel, bandwidth=args.bandwidth, bin_us=args.bin_us,
+                          avg_us=args.avg_us, threshold_db=args.threshold_db,
+                          floor_dbfs=args.floor_dbfs, floor_percentile=args.floor_percentile,
+                          merge_us=args.merge_us, min_us=args.min_us)
+
+
+def _cmd_bursts(args: argparse.Namespace) -> int:
+    rec = Recording.open(args.recording)
+    p = _params(args)
+    meter = _Meter("bursts")
+    try:
+        found, floors = _bursts.detect(rec, p, meter)
+    finally:
+        meter.close()
+    fs = rec.sample_rate
+    w = csv.writer(sys.stdout, lineterminator="\n")
+    w.writerow(["start_sample", "end_sample", "start_s", "length_us", "power_db", "run",
+                "truncated"])
+    for b in found:
+        w.writerow(["%.2f" % b.start, "%.2f" % b.end, "%.9f" % (rec.global_index(b.start) / fs),
+                    "%.3f" % (b.length / fs * 1e6), "%.1f" % b.power_db, b.run,
+                    int(b.truncated)])
+    if args.annotate:
+        rec.replace_annotations("rf-helpers bursts", _bursts.annotations(rec, found, p))
+    fl = ", ".join("%.1f" % f for f in floors)
+    print("%d bursts in %d runs (%d with samples lost before them), floor %s dBFS, "
+          "integrity %s" % (len(found), len(rec.runs), rec.gaps, fl, _integrity(rec)),
+          file=sys.stderr)
+    return 0
+
+
+def _cmd_envelope(args: argparse.Namespace) -> int:
+    rec = Recording.open(args.recording)
+    fs = rec.sample_rate
+    start = None if args.start is None else int(round(args.start * fs))
+    end = None if args.end is None else int(round(args.end * fs))
+    meter = _Meter("envelope")
+    try:
+        env = _bursts.envelope(rec, _params(args), args.run, start, end, args.points,
+                               progress=meter)
+    finally:
+        meter.close()
+    w = csv.writer(sys.stdout, lineterminator="\n")
+    w.writerow(["t_s", "power_dbfs"])
+    for t, pw in zip(env.t, env.power_dbfs):
+        w.writerow(["%.9f" % t, "%.2f" % pw])
+    print("%d points of %.3f us, floor %.1f dBFS, threshold %.1f dBFS, integrity %s"
+          % (len(env.t), env.step_s * 1e6, env.floor_dbfs, env.threshold_dbfs,
+             _integrity(rec)), file=sys.stderr)
+    return 0
+
+
+def _detection_args(s: argparse.ArgumentParser) -> None:
+    s.add_argument("recording", help="any file name of the recording, or its base")
+    s.add_argument("--channel", type=_number, help="channel frequency, moved to 0 Hz")
+    s.add_argument("--bandwidth", type=_number, help="low-pass of about this width")
+    s.add_argument("--threshold-db", type=float, default=15.0,
+                   help="over the floor (default 15)")
+    s.add_argument("--floor-dbfs", type=float, help="fixed floor instead of the estimate")
+    s.add_argument("--floor-percentile", type=float, default=10.0,
+                   help="percentile of the envelope used as first estimate of the floor "
+                   "(default 10; the channel must be quiet at least that share of the time)")
+    s.add_argument("--bin-us", type=float, default=1.0, help="power bins (default 1 us)")
+    s.add_argument("--avg-us", type=float, default=4.0, help="smoothing (default 4 us)")
+    s.add_argument("--merge-us", type=float, default=5.0,
+                   help="merge gaps shorter than this (default 5 us)")
+    s.add_argument("--min-us", type=float, default=50.0,
+                   help="drop bursts shorter than this (default 50 us)")
+
+
+def _parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="rfh", description="Measure IEEE 802.15.4 radios on the air with an SDR. "
+        "Recordings are SigMF files; frequencies and rates take k, M and G suffixes.")
+    ap.add_argument("--version", action="version", version="rf-helpers " + __version__)
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    s = sub.add_parser("info", help="summary of a recording")
+    s.add_argument("recording", help="any file name of the recording, or its base")
+    s.set_defaults(func=_cmd_info)
+
+    s = sub.add_parser("import-hackrf", help="describe a hackrf_transfer file as a SigMF "
+                       "recording, without copying it")
+    s.add_argument("iq", help="file written by hackrf_transfer -r")
+    s.add_argument("--rate", type=_number, required=True, help="sample rate (-s)")
+    s.add_argument("--freq", type=_number, required=True, help="center frequency (-f)")
+    s.add_argument("--datetime", help="ISO-8601 UTC time of the first sample, if known")
+    s.add_argument("--description", help="free text for core:description")
+    s.add_argument("--hw", default="HackRF", help="text for core:hw (default HackRF)")
+    s.add_argument("--force", action="store_true", help="replace an existing metadata file")
+    s.set_defaults(func=_cmd_import_hackrf)
+
+    s = sub.add_parser("bursts", help="find the bursts (frames) of a recording, as CSV")
+    _detection_args(s)
+    s.add_argument("--annotate", action="store_true",
+                   help="also store the bursts as annotations of the recording")
+    s.set_defaults(func=_cmd_bursts)
+
+    s = sub.add_parser("envelope", help="the power envelope the detection sees, as CSV, "
+                       "to plot it")
+    _detection_args(s)
+    s.add_argument("--run", type=int, default=0, help="run of the recording (default 0)")
+    s.add_argument("--start", type=float, help="from this time of the file, in seconds")
+    s.add_argument("--end", type=float, help="up to this time of the file, in seconds")
+    s.add_argument("--points", type=int, help="at most this many points (the highest "
+                   "value of the bins each one covers)")
+    s.set_defaults(func=_cmd_envelope)
+    return ap
+
+
+def main(argv: list | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except BrokenPipeError:
+        return 0
+    except KeyboardInterrupt:
+        print("rfh: interrupted", file=sys.stderr)
+        return 130
+    except (SigMFError, ValueError, OSError) as e:
+        print("rfh: %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rf-helpers"
+dynamic = ["version"]
+description = "Tools to measure IEEE 802.15.4 radios on the air with an SDR"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "LGPL-2.1-only"}
+dependencies = ["numpy>=1.22"]
+
+[project.optional-dependencies]
+plot = ["matplotlib"]
+
+[project.scripts]
+rfh = "rf_helpers.cli:main"
+
+[tool.setuptools]
+packages = ["rf_helpers"]
+
+[tool.setuptools.dynamic]
+version = {attr = "rf_helpers.__version__"}
