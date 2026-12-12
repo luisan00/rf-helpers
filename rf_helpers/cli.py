@@ -8,6 +8,8 @@ import csv
 import statistics
 import sys
 
+import numpy as np
+
 from . import __version__
 from . import bursts as _bursts
 from .hackrf import import_raw
@@ -230,6 +232,85 @@ def _cmd_ack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _span(text: str) -> tuple:
+    """MIN:MAX as two numbers."""
+    try:
+        lo, hi = (float(v) for v in text.split(":"))
+    except ValueError:
+        raise ValueError("expected MIN:MAX, not %r" % text) from None
+    return lo, hi
+
+
+def _cmd_csma(args: argparse.Namespace) -> int:
+    from . import csma as _csma
+    rec = Recording.open(args.recording)
+    meter = _Meter("csma")
+    try:
+        found, _ = _bursts.detect(rec, _params(args), meter)
+    finally:
+        meter.close()
+    lo, hi = _span(args.frame_us)
+    res = _csma.waits(found, rec.sample_rate,
+                      _csma.Rules(lo, hi, args.frame_min_db, args.window_min_us, args.limit_us))
+    fs, unit = rec.sample_rate, args.unit_us
+    w = csv.writer(sys.stdout, lineterminator="\n")
+    w.writerow(["window_s", "window_us", "frame_s", "delay_us", "delay_periods", "run"])
+    for x in res.waits:
+        win = x.window
+        row = ["%.9f" % (rec.global_index(win.start) / fs), "%.1f" % (win.length / fs * 1e6)]
+        if x.frame is None:
+            row += ["", "", ""]
+        else:
+            row += ["%.9f" % (rec.global_index(x.frame.start) / fs), "%.1f" % x.delay_us,
+                    "%.2f" % (x.delay_us / unit)]
+        w.writerow(row + [win.run])
+    d = res.delays_us
+    paired = sum(1 for x in res.waits if x.frame is not None)
+    print("%d windows, %d with a frame after them, %d without (between the first and last "
+          "frame), %d frames after no window" % (len(res.waits), paired, res.without,
+                                                 len(res.outside)), file=sys.stderr)
+    if len(d):
+        q = np.percentile(d, [0, 10, 50, 90, 100])
+        print("delay from the end of the window to the frame, us: min %.0f, p10 %.0f, median "
+              "%.0f, p90 %.0f, max %.0f (%.2f periods of %g us)" % (*q, q[4] / unit, unit),
+              file=sys.stderr)
+    if args.max_be is not None:
+        print("one try waits at most %d periods with BE %d" % (2 ** args.max_be - 1,
+                                                               args.max_be), file=sys.stderr)
+    print("integrity %s" % _integrity(rec), file=sys.stderr)
+    return 0
+
+
+def _cmd_csma_model(args: argparse.Namespace) -> int:
+    from . import csma as _csma
+    bes = _csma.be_schedule(args.min_be, args.max_be, args.max_backoffs)
+    print("BE of the tries: %s, backoff period %g us" % (",".join(map(str, bes)), args.unit_us))
+    if args.fit:
+        with open(args.fit, newline="") as f:
+            rows = list(csv.DictReader(f))
+        try:
+            L = [float(r["window_us"]) for r in rows]
+            g = [int(r["gave"]) for r in rows]
+            n = [int(r["tries"]) for r in rows]
+        except (KeyError, ValueError) as e:
+            raise ValueError("%s needs the columns window_us, gave and tries (%s)"
+                             % (args.fit, e)) from None
+        k, k_lo, k_hi = _csma.fit_k(L, g, n, bes, args.unit_us, args.k_max_us)
+        print("k fitted: %.0f us (95 %% range %.0f to %.0f us)" % (k, k_lo, k_hi))
+        p = _csma.give_up(L, bes, k, args.unit_us)
+        print("window_us,gave,tries,measured_pct,model_pct")
+        for i in range(len(L)):
+            print("%.0f,%d,%d,%.1f,%.1f" % (L[i], g[i], n[i], 100 * g[i] / n[i], 100 * p[i]))
+        return 0
+    if args.k_us is None or not args.window_us:
+        raise ValueError("give --k-us and --window-us, or --fit")
+    p = _csma.give_up(args.window_us, bes, args.k_us, args.unit_us)
+    print("window_us,give_up_pct")
+    for L, v in zip(args.window_us, p):
+        print("%.0f,%.1f" % (L, 100 * v))
+    return 0
+
+
 def _detection_args(s: argparse.ArgumentParser) -> None:
     s.add_argument("recording", help="any file name of the recording, or its base")
     s.add_argument("--channel", type=_number, help="channel frequency, moved to 0 Hz")
@@ -333,6 +414,36 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--aifs-us", type=float, default=1000.0,
                    help="AIFS to compare with (default 1000 us, SUN PHYs)")
     s.set_defaults(func=_cmd_ack)
+
+    s = sub.add_parser("csma", help="delay from the end of each busy window to the next frame "
+                       "of a device under CSMA-CA, as CSV")
+    _detection_args(s)
+    s.add_argument("--frame-us", required=True, metavar="MIN:MAX",
+                   help="length of the frames of the device, such as 680:710")
+    s.add_argument("--frame-min-db", type=float, default=0.0,
+                   help="frames at least this much over the floor (default 0)")
+    s.add_argument("--window-min-us", type=float, default=2000.0,
+                   help="bursts at least this long are busy windows (default 2000)")
+    s.add_argument("--limit-us", type=float, default=15000.0,
+                   help="a frame later than this after a window is not its own (default 15000)")
+    s.add_argument("--unit-us", type=float, default=320.0,
+                   help="backoff period (default 320 us, O-QPSK at 2.4 GHz)")
+    s.add_argument("--max-be", type=int, help="largest BE expected, to compare with")
+    s.set_defaults(func=_cmd_csma)
+
+    s = sub.add_parser("csma-model", help="chance of giving up on a busy window under "
+                       "unslotted CSMA-CA, or fit its constant to counts")
+    s.add_argument("--min-be", type=int, default=3, help="macMinBe (default 3)")
+    s.add_argument("--max-be", type=int, default=5, help="macMaxBe (default 5)")
+    s.add_argument("--max-backoffs", type=int, default=4,
+                   help="macMaxCsmaBackoffs (default 4)")
+    s.add_argument("--unit-us", type=float, default=320.0,
+                   help="backoff period (default 320 us, O-QPSK at 2.4 GHz)")
+    s.add_argument("--k-us", type=float, help="time that is not backoff, see --fit")
+    s.add_argument("--window-us", type=float, nargs="+", help="busy window lengths")
+    s.add_argument("--fit", help="CSV with window_us, gave and tries: fit k to it")
+    s.add_argument("--k-max-us", type=float, help="largest k tried by --fit")
+    s.set_defaults(func=_cmd_csma_model)
     return ap
 
 
