@@ -22,6 +22,8 @@ rf_helpers/
   bursts.py     ráfagas y envolvente de potencia
   sunfsk.py     demodulación SUN FSK de 2 niveles sin FEC
   ack.py        tiempo del ACK
+  frames.py     tramas enteras: PSDU sin blanqueo, FCS y cabecera MAC
+  mac.py        FCS y campos de la cabecera MAC de 802.15.4
   csma.py       backoff de CSMA-CA y modelo de 6.3.2.1
   plot.py       figuras de la envolvente, del ACK y del backoff
   live.py       espectro, cascada, envolvente y medida del ACK de lo que llega en vivo
@@ -53,6 +55,7 @@ rfh convert <grabación> <copia>  copia, entera o un trozo, en SigMF conforme o 
 rfh bursts <grabación>           ráfagas, en CSV
 rfh envelope <grabación>         envolvente de potencia, en CSV
 rfh ack <grabación> ...          tiempo del ACK en SUN FSK, en CSV
+rfh frames <grabación> ...       cada trama entera: tipo, secuencia, direcciones y si el FCS cuadra, en CSV
 rfh csma <grabación> ...         retardo tras cada ventana ocupada, en CSV
 rfh csma-model ...               probabilidad de abandonar y ajuste del modelo
 rfh plot-envelope <grabación>    figura de la envolvente con el ruido y el umbral

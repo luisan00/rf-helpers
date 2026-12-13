@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-only
-"""SUN FSK (IEEE 802.15.4 clause 20, MR-FSK): the symbol grid, the SFD and the PHR of a
-burst, for 2-FSK without FEC (one bit per symbol).
+"""SUN FSK (IEEE 802.15.4 clause 20, MR-FSK): the symbol grid, the SFD, the PHR and the
+PSDU of a burst, for 2-FSK without FEC (one bit per symbol).
 
 The frequency of the channel is followed with a discriminator after a low-pass of the
 width of the signal. The alternating preamble (0101...) gives the phase of the symbol grid
 from its zero crossings, which is what sets the time of every symbol. The bits, read on
 that grid, give where the SFD is and what the PHR says. A whole number of symbols is never
 guessed: times are anchored on the SFD.
+
+The PSDU is read on the same grid with the symbol period of the sender, and de-whitened
+with the PN9 of 17.2.3 when the PHR says it was whitened (20.4).
 
 Times are fractional sample indexes of the dataset file.
 """
@@ -139,10 +142,12 @@ def grid(dm: Discriminator, start: float, crossings: int = 16) -> Grid | None:
     return Grid(t0 - T, float(np.std(r - t0)) / T, fc)
 
 
-def symbols(dm: Discriminator, t0: float, n: int, fc: float) -> np.ndarray:
+def symbols(dm: Discriminator, t0: float, n: int, fc: float,
+            period: float | None = None) -> np.ndarray:
     """Bits of n symbols from t0: the sign of the mean frequency, against fc, over the
-    middle half of each symbol."""
-    T = dm.T
+    middle half of each symbol. period is the symbol period in samples (default the
+    nominal one)."""
+    T = period or dm.T
     a = int(t0) - 1
     f, t = dm.freq(a, int(t0 + n * T) + 2)
     cf = np.concatenate(([0.0], np.cumsum(f - fc)))
@@ -197,3 +202,29 @@ def end_of_frame(dm: Discriminator, frame: Frame, ppm: float = 0.0) -> float:
     the symbols of a sender whose clock is ppm fast."""
     n = SFD_SYMBOLS + PHR_SYMBOLS + 8 * frame.length
     return frame.sfd + n * dm.T * (1 - ppm * 1e-6)
+
+
+def pn9(n: int) -> np.ndarray:
+    """The first n bits of the PN9 of data whitening (17.2.3): the feedback of a 9 bit
+    register seeded with ones, x0 xor x5, from the first clock."""
+    s, out = 0x1FF, np.empty(n, np.uint8)
+    for i in range(n):
+        b = (s ^ (s >> 5)) & 1
+        out[i] = b
+        s = (s >> 1) | (b << 8)
+    return out
+
+
+def psdu(dm: Discriminator, frame: Frame, ppm: float = 0.0) -> bytes:
+    """The octets of the PSDU after the PHR, FCS included, read with the symbols of a sender
+    whose clock is ppm fast and de-whitened when the PHR says so. Each octet is sent least
+    significant bit first."""
+    T = dm.T * (1 - ppm * 1e-6)
+    fc = frame.carrier_hz if np.isfinite(frame.carrier_hz) else frame.grid.carrier_hz
+    t0 = frame.sfd + (SFD_SYMBOLS + PHR_SYMBOLS) * T
+    bits = symbols(dm, t0, 8 * frame.length, fc, T) ^ np.uint8(frame.inverted)
+    if frame.whitened:
+        bits ^= pn9(len(bits))
+    if not len(bits):
+        return b""
+    return np.packbits(bits.reshape(-1, 8), axis=1, bitorder="little").tobytes()

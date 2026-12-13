@@ -343,6 +343,55 @@ def _span(text: str) -> tuple:
     return lo, hi
 
 
+FRAME_COLUMNS = ["frame_s", "end_s", "length", "fcs", "whitened", "fcs_ok", "type", "version",
+                 "seq", "ar", "pending", "dst_pan", "dst", "src_pan", "src", "header_octets",
+                 "payload_octets", "sender_ppm", "power_db"]
+
+
+def _cmd_frames(args: argparse.Namespace) -> int:
+    from collections import Counter
+
+    from . import frames as _frames
+    from . import mac as _mac
+    rec = Recording.open(args.recording)
+    p = _frames.Params(channel=args.channel, symbol_rate=args.symbol_rate,
+                       mod_index=args.mod_index, max_preamble_octets=args.max_preamble_octets,
+                       sfd=int(args.sfd, 0), sender_clock=not args.no_sender_clock)
+    meter = _Meter("frames")
+    try:
+        res = _frames.decode_all(rec, p, meter)
+    finally:
+        meter.close()
+    fs = rec.sample_rate
+    w = csv.writer(sys.stdout, lineterminator="\n")
+    w.writerow(FRAME_COLUMNS + (["psdu"] if args.hex else []))
+    for f in res.frames:
+        h = f.header
+        fcs = 2 if f.fcs_16 else 4
+        row = ["%.9f" % (rec.global_index(f.sfd) / fs), "%.9f" % (rec.global_index(f.end) / fs),
+               f.length, 8 * fcs, int(f.whitened), int(f.fcs_ok)]
+        if h is None:
+            row += [""] * 9 + ["", ""]
+        else:
+            row += [h.type_name, h.version, "" if h.seq is None else h.seq, int(h.ar),
+                    int(h.pending), "" if h.dst_pan is None else "0x%04x" % h.dst_pan,
+                    _mac.address(h.dst, h.dst_mode),
+                    "" if h.src_pan is None else "0x%04x" % h.src_pan,
+                    _mac.address(h.src, h.src_mode), h.length,
+                    max(0, f.length - fcs - h.length) if h.complete else ""]
+        row += ["%.2f" % f.sender_ppm, "%.1f" % f.power_db]
+        if args.hex:
+            row.append(f.psdu.hex())
+        w.writerow(row)
+    good = sum(f.fcs_ok for f in res.frames)
+    types = Counter(f.header.type_name if f.header else "other" for f in res.frames if f.fcs_ok)
+    print("%d frames, %d with a good FCS (%s)" % (len(res.frames), good, ", ".join(
+        "%s %d" % kv for kv in sorted(types.items())) or "none"), file=sys.stderr)
+    _print_skipped(res.skipped)
+    print("integrity %s" % _integrity(rec), file=sys.stderr)
+    return 0
+
+
 def _cmd_csma(args: argparse.Namespace) -> int:
     from . import csma as _csma
     rec = Recording.open(args.recording)
@@ -599,6 +648,20 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--channel", type=_number, required=True, help="channel frequency")
     _ack_args(s)
     s.set_defaults(func=_cmd_ack)
+
+    s = sub.add_parser("frames", help="every SUN FSK frame of a recording read whole: PHR, "
+                       "FCS and MAC header (type, sequence number, addresses), as CSV")
+    s.add_argument("recording", help="any file name of the recording, or its base")
+    s.add_argument("--channel", type=_number, required=True, help="channel frequency")
+    s.add_argument("--symbol-rate", type=_number, required=True, help="symbols per second")
+    s.add_argument("--mod-index", type=float, required=True, help="modulation index")
+    s.add_argument("--max-preamble-octets", type=int, default=32,
+                   help="longest preamble to search (default 32)")
+    s.add_argument("--sfd", default="0x904E", help="SFD as sent (default 0x904E, uncoded)")
+    s.add_argument("--no-sender-clock", action="store_true",
+                   help="read with the nominal symbol period, not the one of the sender")
+    s.add_argument("--hex", action="store_true", help="add the PSDU in hexadecimal")
+    s.set_defaults(func=_cmd_frames)
 
     s = sub.add_parser("listen", help="Ack timing live, on the samples that another program "
                        "sends over UDP (SDR++ with its IQ exporter), as CSV")

@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+"""Whole frames read from synthetic recordings of known content."""
+
+import contextlib
+import csv
+import io
+import os
+import tempfile
+import unittest
+
+import numpy as np
+
+from rf_helpers import frames, mac
+from rf_helpers.cli import main
+from rf_helpers.sigmf import Recording
+
+from .synth import cpfsk, ppdu_bits, write
+
+FS, FC, CH = 4e6, 865.725e6, 865.225e6
+
+
+def data_frame(seq, payload, fcs_16=True):
+    """A data frame with AR, PAN ID compression and extended addresses, as RIOT sends."""
+    fc = 1 | 1 << 5 | 1 << 6 | 3 << 10 | 1 << 12 | 3 << 14
+    body = fc.to_bytes(2, "little") + bytes([seq]) + b"\x23\x00" + bytes(range(1, 9)) + \
+        bytes(range(11, 19)) + payload
+    n = 2 if fcs_16 else 4
+    return body + (mac.crc16(body) if fcs_16 else mac.crc32(body)).to_bytes(n, "little")
+
+
+def scene(psdus, rate=200e3, h=1.0, whiten=True, fcs_16=True, ppm=0.0, seed=3,
+          corrupt=None, gap_ms=2.0):
+    """The frames one after the other, gap_ms apart and after as much quiet, from a sender
+    ppm fast."""
+    rng = np.random.default_rng(seed)
+    T = FS / rate
+    period = T / (1 + ppm * 1e-6)
+    parts, t = [], gap_ms * 1e-3 * FS
+    for i, p in enumerate(psdus):
+        bits = ppdu_bits(0, 8, rng, psdu=p, whiten=whiten, fcs_16=fcs_16)
+        if corrupt == i:
+            bits[-40] ^= 1                              # a bit of the FCS... or before it
+        parts.append((t + 0.37, bits))
+        t += len(bits) * period + gap_ms * 1e-3 * FS
+    n = int(t)
+    x = np.zeros(n, complex)
+    for t0, bits in parts:
+        x += cpfsk(n, FS, bits, t0, period, h * rate / 2, CH * ppm * 1e-6)
+    x = 0.5 * x * np.exp(2j * np.pi * (CH - FC) * np.arange(n) / FS)
+    return x + 0.01 * (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / np.sqrt(2)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = os.path.join(self.tmp.name, "rec")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def decode(self, x, rate=200e3, h=1.0, **kw):
+        write(self.base, x, FS, FC)
+        return frames.decode_all(Recording.open(self.base), frames.Params(CH, rate, h, **kw))
+
+
+class TestFrames(Base):
+    def test_whitened_and_not(self):
+        psdus = [data_frame(7, b"ping"), data_frame(8, b"pong" * 10)]
+        for whiten in (True, False):
+            res = self.decode(scene(psdus, whiten=whiten))
+            self.assertEqual([f.psdu for f in res.frames], psdus)
+            self.assertTrue(all(f.fcs_ok and f.whitened == whiten for f in res.frames))
+            self.assertEqual([f.header.seq for f in res.frames], [7, 8])
+
+    def test_fcs_32_and_other_modes(self):
+        psdus = [data_frame(1, b"abc", fcs_16=False)]
+        for rate, h in ((50e3, 1.0), (100e3, 0.5), (300e3, 0.5)):
+            res = self.decode(scene(psdus, rate, h, fcs_16=False), rate, h)
+            self.assertEqual(len(res.frames), 1, (rate, h, res.skipped))
+            f = res.frames[0]
+            self.assertEqual((f.psdu, f.fcs_16, f.fcs_ok), (psdus[0], False, True))
+
+    def test_long_frame_and_sender_clock(self):
+        """1500 octets from a sender 60 ppm fast (20.6.5 allows 300 ppm in the symbol rate):
+        on its own clock they all read right, on the nominal one the last symbols are almost
+        one off and the FCS fails. Quiet before and after, so the channel is not busy more
+        than 90 % of the time."""
+        payload = np.random.default_rng(9).integers(0, 256, 1500 - 25, np.uint8).tobytes()
+        psdus = [data_frame(3, payload)]
+        x = scene(psdus, 50e3, 1.0, ppm=60.0, gap_ms=40.0)
+        f = self.decode(x, 50e3, 1.0).frames[0]
+        self.assertAlmostEqual(f.sender_ppm, 60.0, delta=1.5)
+        self.assertEqual((f.psdu, f.fcs_ok), (psdus[0], True))
+        nominal = self.decode(x, 50e3, 1.0, sender_clock=False).frames[0]
+        self.assertFalse(nominal.fcs_ok)
+
+    def test_damaged_frame(self):
+        psdus = [data_frame(4, b"x" * 30), data_frame(5, b"y" * 30)]
+        res = self.decode(scene(psdus, corrupt=0))
+        self.assertEqual([f.fcs_ok for f in res.frames], [False, True])
+        self.assertEqual(res.frames[0].header.seq, 4)          # the header still reads
+
+
+class TestCli(Base):
+    def test_frames(self):
+        psdus = [data_frame(7, b"ping"), data_frame(8, b"pong")]
+        write(self.base, scene(psdus), FS, FC)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(main(["frames", self.base, "--channel", "865.225M",
+                                   "--symbol-rate", "200k", "--mod-index", "1", "--hex"]), 0)
+        rows = list(csv.DictReader(io.StringIO(out.getvalue())))
+        self.assertEqual(len(rows), 2)
+        r = rows[0]
+        self.assertEqual((r["type"], r["seq"], r["ar"], r["fcs_ok"], r["whitened"], r["fcs"]),
+                         ("data", "7", "1", "1", "1", "16"))
+        self.assertEqual((r["dst_pan"], r["src_pan"], r["header_octets"], r["payload_octets"]),
+                         ("0x0023", "", "21", "4"))
+        self.assertEqual(r["dst"], "08:07:06:05:04:03:02:01")
+        self.assertEqual(r["psdu"], psdus[0].hex())
+        self.assertIn("2 frames, 2 with a good FCS (data 2)", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,7 @@ from __future__ import annotations
 import numpy as np
 
 from rf_helpers.sigmf import DATATYPES, new_meta, write_meta
+from rf_helpers.sunfsk import pn9
 
 
 def fsk(n: int, fs: float, rate: float, dev: float, rng: np.random.Generator) -> np.ndarray:
@@ -38,16 +39,25 @@ def scene(fs: float, fc: float, channel: float, total_s: float, bursts: list, *,
 
 
 def ppdu_bits(length: int, preamble_octets: int, rng: np.random.Generator, *,
-              sfd: int = 0x904E, fcs_16: bool = False) -> np.ndarray:
+              sfd: int = 0x904E, fcs_16: bool = False, psdu: bytes | None = None,
+              whiten: bool = False) -> np.ndarray:
     """Bits of a SUN FSK PPDU without FEC, in the order they are sent: preamble (0x55
-    octets), SFD, PHR (Frame Length and FCS type, the first bit sent as the highest) and a
-    random PSDU of length octets."""
-    phr = (0x1000 if fcs_16 else 0) | (length & 0x7FF)
+    octets), SFD, PHR (Frame Length, FCS type and Data Whitening, the first bit sent as the
+    highest) and a PSDU: the octets given (each one least significant bit first, whitened
+    with the PN9 if asked), or length random octets."""
+    if psdu is not None:
+        length = len(psdu)
+    phr = (0x1000 if fcs_16 else 0) | (0x0800 if whiten else 0) | (length & 0x7FF)
     head = [0, 1] * (4 * preamble_octets)
     head += [(sfd >> (15 - i)) & 1 for i in range(16)]
     head += [(phr >> (15 - i)) & 1 for i in range(16)]
-    return np.concatenate((np.array(head, np.uint8),
-                           rng.integers(0, 2, 8 * length).astype(np.uint8)))
+    if psdu is None:
+        body = rng.integers(0, 2, 8 * length).astype(np.uint8)
+    else:
+        body = np.unpackbits(np.frombuffer(psdu, np.uint8), bitorder="little")
+        if whiten:
+            body = body ^ pn9(len(body))
+    return np.concatenate((np.array(head, np.uint8), body))
 
 
 def cpfsk(n: int, fs: float, bits: np.ndarray, t0: float, period: float, dev: float,
