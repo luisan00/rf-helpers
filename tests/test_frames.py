@@ -50,6 +50,36 @@ def scene(psdus, rate=200e3, h=1.0, whiten=True, fcs_16=True, ppm=0.0, seed=3,
     return x + 0.01 * (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / np.sqrt(2)
 
 
+def ack_frame(seq):
+    body = b"\x02\x00" + bytes([seq])
+    return body + mac.crc16(body).to_bytes(2, "little")
+
+
+def no_ar(seq):
+    """A data frame that asks for no Ack."""
+    fc = 1 | 1 << 6 | 3 << 10 | 1 << 12 | 3 << 14
+    body = fc.to_bytes(2, "little") + bytes([seq]) + b"\x23\x00" + bytes(range(1, 17))
+    return body + mac.crc16(body).to_bytes(2, "little")
+
+
+def timeline(items, rate=200e3, h=1.0, seed=3, tail_ms=2.0):
+    """Frames one after the other: items are (quiet before the frame in ms, its PSDU)."""
+    rng = np.random.default_rng(seed)
+    T = FS / rate
+    parts, t = [], 0.0
+    for quiet_ms, p in items:
+        t += quiet_ms * 1e-3 * FS
+        bits = ppdu_bits(0, 8, rng, psdu=p, whiten=True, fcs_16=True)
+        parts.append((t + 0.37, bits))
+        t += len(bits) * T
+    n = int(t + tail_ms * 1e-3 * FS)
+    x = np.zeros(n, complex)
+    for t0, bits in parts:
+        x += cpfsk(n, FS, bits, t0, T, h * rate / 2)
+    x = 0.5 * x * np.exp(2j * np.pi * (CH - FC) * np.arange(n) / FS)
+    return x + 0.01 * (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / np.sqrt(2)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -101,6 +131,48 @@ class TestFrames(Base):
         self.assertEqual(res.frames[0].header.seq, 4)          # the header still reads
 
 
+class TestLinks(Base):
+    ITEMS = [(2, data_frame(7, b"a")), (1, ack_frame(7)),         # its Ack at once
+             (5, data_frame(8, b"b")),                             # no Ack: tried again
+             (6, data_frame(8, b"b")), (1, ack_frame(8)),
+             (5, data_frame(9, b"c")), (1, ack_frame(9)),         # Acked, sent again all
+             (6, data_frame(9, b"c")), (1, ack_frame(9)),         # the same
+             (5, data_frame(10, b"d")), (1, ack_frame(11)),       # the Ack of another frame
+             (5, no_ar(12))]
+
+    def test_acks_and_retries(self):
+        res = self.decode(timeline(self.ITEMS))
+        f = res.frames
+        self.assertEqual(len(f), len(self.ITEMS))
+        self.assertEqual([x.acked for x in f],
+                         [True, None, False, True, None, True, None, True, None, False, None,
+                          None])
+        self.assertEqual([x.attempt for x in f], [1, None, 1, 2, None, 1, None, 2, None, 1,
+                                                  None, 1])
+        self.assertEqual([x.acked_before for x in f],
+                         [False] * 7 + [True] + [False] * 4)
+        self.assertEqual((f[0].ack, f[3].ack, f[7].ack), (1, 4, 8))
+        self.assertAlmostEqual(f[3].retry_after_us, 6000.0, delta=2.0)
+        ack9 = (len(ppdu_bits(0, 8, None, psdu=ack_frame(9))) / 200e3) * 1e6
+        self.assertAlmostEqual(f[7].retry_after_us, 1000.0 + ack9 + 6000.0, delta=2.0)
+        self.assertEqual(frames.summary(f), [
+            "6 frames asked for an Ack: 4 had it, 2 did not", "retries: try 2 2 times",
+            "1 sent again although an Ack of a try before was on the air"])
+
+    def test_retry_window(self):
+        items = [(2, data_frame(7, b"a")), (50, data_frame(7, b"a"))]
+        x = timeline(items)
+        self.assertEqual([f.attempt for f in self.decode(x).frames], [1, 2])
+        self.assertEqual([f.attempt for f in self.decode(x, retry_window_s=0.02).frames],
+                         [1, 1])
+
+    def test_ack_window(self):
+        items = [(2, data_frame(7, b"a")), (4, ack_frame(7))]
+        x = timeline(items)
+        self.assertEqual(self.decode(x).frames[0].acked, False)        # 4 ms is too late
+        self.assertEqual(self.decode(x, ack_window_us=5000).frames[0].acked, True)
+
+
 class TestCli(Base):
     def test_frames(self):
         psdus = [data_frame(7, b"ping"), data_frame(8, b"pong")]
@@ -119,6 +191,9 @@ class TestCli(Base):
         self.assertEqual(r["dst"], "08:07:06:05:04:03:02:01")
         self.assertEqual(r["psdu"], psdus[0].hex())
         self.assertIn("2 frames, 2 with a good FCS (data 2)", err.getvalue())
+        self.assertEqual([(r["acked"], r["attempt"], r["retry_after_us"]) for r in rows],
+                         [("0", "1", ""), ("0", "1", "")])
+        self.assertIn("2 frames asked for an Ack: 0 had it, 2 did not", err.getvalue())
 
 
 if __name__ == "__main__":

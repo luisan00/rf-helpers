@@ -357,7 +357,8 @@ def _span(text: str) -> tuple:
 
 FRAME_COLUMNS = ["frame_s", "end_s", "length", "fcs", "whitened", "fcs_ok", "type", "version",
                  "seq", "ar", "pending", "dst_pan", "dst", "src_pan", "src", "header_octets",
-                 "payload_octets", "sender_ppm", "power_db"]
+                 "payload_octets", "sender_ppm", "power_db", "acked", "attempt",
+                 "retry_after_us", "acked_before"]
 
 
 def _cmd_frames(args: argparse.Namespace) -> int:
@@ -368,7 +369,8 @@ def _cmd_frames(args: argparse.Namespace) -> int:
     rec = Recording.open(args.recording)
     p = _frames.Params(channel=args.channel, symbol_rate=args.symbol_rate,
                        mod_index=args.mod_index, max_preamble_octets=args.max_preamble_octets,
-                       sfd=int(args.sfd, 0), sender_clock=not args.no_sender_clock)
+                       sfd=int(args.sfd, 0), sender_clock=not args.no_sender_clock,
+                       ack_window_us=args.ack_window_us, retry_window_s=args.retry_window_s)
     meter = _Meter("frames")
     try:
         res = _frames.decode_all(rec, p, meter)
@@ -391,7 +393,10 @@ def _cmd_frames(args: argparse.Namespace) -> int:
                     "" if h.src_pan is None else "0x%04x" % h.src_pan,
                     _mac.address(h.src, h.src_mode), h.length,
                     max(0, f.length - fcs - h.length) if h.complete else ""]
-        row += ["%.2f" % f.sender_ppm, "%.1f" % f.power_db]
+        row += ["%.2f" % f.sender_ppm, "%.1f" % f.power_db,
+                "" if f.acked is None else int(f.acked), "" if f.attempt is None else f.attempt,
+                "" if f.retry_after_us is None else "%.1f" % f.retry_after_us,
+                int(f.acked_before)]
         if args.hex:
             row.append(f.psdu.hex())
         w.writerow(row)
@@ -399,6 +404,8 @@ def _cmd_frames(args: argparse.Namespace) -> int:
     types = Counter(f.header.type_name if f.header else "other" for f in res.frames if f.fcs_ok)
     print("%d frames, %d with a good FCS (%s)" % (len(res.frames), good, ", ".join(
         "%s %d" % kv for kv in sorted(types.items())) or "none"), file=sys.stderr)
+    for line in _frames.summary(res.frames):
+        print(line, file=sys.stderr)
     _print_skipped(res.skipped)
     print("integrity %s" % _integrity(rec), file=sys.stderr)
     return 0
@@ -672,6 +679,11 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--sfd", default="0x904E", help="SFD as sent (default 0x904E, uncoded)")
     s.add_argument("--no-sender-clock", action="store_true",
                    help="read with the nominal symbol period, not the one of the sender")
+    s.add_argument("--ack-window-us", type=float, default=3000.0,
+                   help="longest time from the end of a frame to the start of its Ack "
+                   "(default 3000 us; the standard leaves it to the implementation)")
+    s.add_argument("--retry-window-s", type=float, default=1.0,
+                   help="longest time between two tries of a frame (default 1 s)")
     s.add_argument("--hex", action="store_true", help="add the PSDU in hexadecimal")
     s.set_defaults(func=_cmd_frames)
 
