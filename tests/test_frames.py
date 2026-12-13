@@ -209,6 +209,33 @@ class TestSenders(Base):
         self.assertAlmostEqual(b.symbol_ppm, 0.0, delta=3 * b.symbol_ppm_err + 0.5)
         self.assertLess(b.symbol_ppm_err, min(f.quality.symbol_ppm_err for f in mine))
 
+    def test_symbol_clock_error(self):
+        """The error of the symbol clock of a sender is that of the weighted mean of its
+        frames, or what they scatter when that is more."""
+        good = Quality(0.0, 1.0, 0.01, 0.03, 1.0, 1.0, 0.95, 0.8, 1.2, 5.0, 400, 0.0, 20.0)
+
+        def sender(*ppm_err):
+            fs_ = []
+            for ppm, err in ppm_err:
+                q = replace(good, symbol_ppm=ppm, symbol_ppm_err=err)
+                fs_.append(frames.Decoded(0, 0.0, 0.0, 100.0, 10, True, True, 0.0, 50.0, b"",
+                                          True, None, quality=q, sender="x"))
+            s = frames.senders(fs_, FS, 1.0)[0]
+            return s.symbol_ppm, s.symbol_ppm_err
+
+        within = sender((1.0, 2.0), (-1.0, 2.0), (0.5, 2.0), (-0.5, 2.0))
+        self.assertAlmostEqual(within[0], 0.0)
+        self.assertAlmostEqual(within[1], 1.0)                  # 2 / sqrt(4), not less
+        apart = sender((5.0, 1.0), (-5.0, 1.0), (5.0, 1.0), (-5.0, 1.0))
+        self.assertAlmostEqual(apart[0], 0.0)
+        self.assertAlmostEqual(apart[1], np.std([5, -5, 5, -5], ddof=1) / 2)     # not 0.5
+        weighted = sender((2.0, 1.0), (-8.0, 2.0))
+        self.assertAlmostEqual(weighted[0], 0.0)
+        self.assertAlmostEqual(weighted[1], np.sqrt(20 / 1.25))    # chi2 20, weights 1.25
+        self.assertEqual(sender((3.0, 2.0)), (3.0, 2.0))
+        self.assertEqual(sender((3.0, 2.0), (50.0, 0.0)), (3.0, 2.0))   # no error, left out
+        self.assertTrue(np.isnan(sender((3.0, 0.0))[1]))
+
     def test_interframe_space(self):
         """6.3.1: after B's frame and its Ack B waits LIFS (1 ms) before the next one, after
         its short frame SIFS (1 ms too); a frame 0.5 ms after the Ack is too early."""

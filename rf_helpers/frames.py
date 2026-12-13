@@ -202,13 +202,29 @@ class Sender:
     duty_cycle: float             # airtime over the length of the recording
     carrier_ppm: float            # mean over its frames
     symbol_ppm: float             # over its frames, weighted by their errors
-    symbol_ppm_err: float
+    symbol_ppm_err: float         # larger when the frames scatter more than their errors
     deviation_run: float          # mean over its frames
     deviation_isolated: float
     power_db: float               # mean over its frames, over the floor
     out_of_spec: Counter          # limits of the standard not met, by frames
     ifs_shortest_us: float        # the shortest interframe space before its frames
     retry_after_us: tuple         # shortest and longest time from a try to the next
+
+
+def _weighted_mean(values: list, errors: list) -> tuple:
+    """Mean of the values weighted by their errors, and its standard error. When the values
+    scatter more than their errors say (reduced chi-square over 1), as the symbol rates of
+    real frames can, the error grows by the square root of the reduced chi-square. Values
+    without an error are left out."""
+    pairs = [(v, e) for v, e in zip(values, errors) if e > 0]
+    if not pairs:
+        return float("nan"), float("nan")
+    w = [1 / e ** 2 for _, e in pairs]
+    mean = sum(wi * v for wi, (v, _) in zip(w, pairs)) / sum(w)
+    chi2 = 1.0
+    if len(pairs) > 1:
+        chi2 = sum(wi * (v - mean) ** 2 for wi, (v, _) in zip(w, pairs)) / (len(pairs) - 1)
+    return mean, math.sqrt(max(1.0, chi2) / sum(w))
 
 
 def senders(frames: list, fs: float, seconds: float) -> list:
@@ -230,8 +246,8 @@ def senders(frames: list, fs: float, seconds: float) -> list:
             elif d > 128:
                 back += 1
         qs = [f.quality for f in fs_ if f.quality is not None]
-        w = [1 / q.symbol_ppm_err ** 2 for q in qs if q.symbol_ppm_err > 0]
-        sym = [q.symbol_ppm for q in qs if q.symbol_ppm_err > 0]
+        symbol, symbol_err = _weighted_mean([q.symbol_ppm for q in qs],
+                                            [q.symbol_ppm_err for q in qs])
         nan = float("nan")
 
         def mean(values):
@@ -245,9 +261,7 @@ def senders(frames: list, fs: float, seconds: float) -> list:
             sum(1 for f in fs_ if f.attempt and f.attempt > 1),
             sum(1 for f in fs_ if f.acked is False), skipped, back,
             sum(f.length for f in fs_), airtime, airtime / seconds if seconds else nan,
-            mean([f.sender_ppm for f in fs_]),
-            sum(wi * s for wi, s in zip(w, sym)) / sum(w) if w else nan,
-            1 / math.sqrt(sum(w)) if w else nan,
+            mean([f.sender_ppm for f in fs_]), symbol, symbol_err,
             mean([q.deviation_run for q in qs]), mean([q.deviation_isolated for q in qs]),
             mean([f.power_db for f in fs_]),
             Counter(name for f in fs_ for name in f.out_of_spec),

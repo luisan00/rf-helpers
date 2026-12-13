@@ -296,7 +296,11 @@ def quality(dm: Discriminator, frame: Frame, ppm: float = 0.0) -> Quality | None
     the signal, from its first preamble symbol seen to its last symbol; ppm is the clock of
     the sender (from its carrier), to start from. The symbol clock is fitted first on the
     SHR and the PHR, short enough for any clock the standard allows (300 ppm, 20.6.5), then
-    twice on the whole frame. None when too few edges are found."""
+    twice on the whole frame. None when too few edges are found.
+
+    The symbol rate is that of the line through all the edges, a mean over the frame as in
+    20.6.5. A transmitter whose symbol clock settles over its first milliseconds gives its
+    short frames a different rate from its long ones and from its carrier."""
     period = dm.T * (1 - ppm * 1e-6)
     start = frame.grid.first
     pre = int(round((frame.sfd - start) / period))
