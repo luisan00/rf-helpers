@@ -359,9 +359,57 @@ FRAME_COLUMNS = ["frame_s", "end_s", "length", "fcs", "whitened", "fcs_ok", "typ
                  "seq", "ar", "pending", "dst_pan", "dst", "src_pan", "src", "header_octets",
                  "payload_octets", "sender_ppm", "power_db", "acked", "attempt",
                  "retry_after_us", "acked_before", "symbol_ppm", "symbol_ppm_err",
-                 "crossing_rms_pct", "crossing_max_pct", "deviation_mean_pct", "deviation_run_pct",
+                 "crossing_rms_pct",
+                 "crossing_max_pct", "deviation_mean_pct", "deviation_run_pct",
                  "deviation_isolated_pct", "deviation_p1_pct", "deviation_p99_pct",
-                 "preamble_octets", "out_of_spec"]
+                 "preamble_octets", "out_of_spec", "sender"]
+
+
+def _decode_frames(args: argparse.Namespace):
+    from . import frames as _frames
+    rec = Recording.open(args.recording)
+    p = _frames.Params(channel=args.channel, symbol_rate=args.symbol_rate,
+                       mod_index=args.mod_index, max_preamble_octets=args.max_preamble_octets,
+                       sfd=int(args.sfd, 0), sender_clock=not args.no_sender_clock,
+                       ack_window_us=args.ack_window_us, retry_window_s=args.retry_window_s)
+    meter = _Meter(args.func.__name__[5:])
+    try:
+        res = _frames.decode_all(rec, p, meter)
+    finally:
+        meter.close()
+    return rec, p, res
+
+
+SENDER_COLUMNS = ["sender", "frames", "types", "retries", "without_ack", "seq_skipped",
+                  "seq_back", "octets", "airtime_s", "duty_cycle_pct", "carrier_ppm",
+                  "symbol_ppm", "symbol_ppm_err", "deviation_run_pct", "deviation_isolated_pct",
+                  "power_db", "out_of_spec"]
+
+
+def _number_or_blank(value: float, fmt: str) -> str:
+    return "" if value is None or value != value else fmt % value
+
+
+def _cmd_senders(args: argparse.Namespace) -> int:
+    from . import frames as _frames
+    rec, p, res = _decode_frames(args)
+    n = _number_or_blank
+    seconds = sum(len(r) for r in rec.runs) / rec.sample_rate
+    w = csv.writer(sys.stdout, lineterminator="\n")
+    w.writerow(SENDER_COLUMNS)
+    found = _frames.senders(res.frames, rec.sample_rate, seconds)
+    for s in found:
+        w.writerow([s.name, s.frames, ";".join("%s %d" % kv for kv in sorted(s.types.items())),
+                    s.retries, s.without_ack, s.seq_skipped, s.seq_back, s.octets,
+                    "%.6f" % s.airtime_s, n(100 * s.duty_cycle, "%.3f"),
+                    n(s.carrier_ppm, "%.2f"), n(s.symbol_ppm, "%.2f"), n(s.symbol_ppm_err, "%.2f"),
+                    n(100 * s.deviation_run, "%.1f"), n(100 * s.deviation_isolated, "%.1f"),
+                    n(s.power_db, "%.1f"),
+                    ";".join("%s %d" % kv for kv in sorted(s.out_of_spec.items()))])
+    print("%d senders in %.1f s, %d frames with a good FCS" % (
+        len(found), seconds, sum(s.frames for s in found)), file=sys.stderr)
+    print("integrity %s" % _integrity(rec), file=sys.stderr)
+    return 0
 
 
 def _cmd_frames(args: argparse.Namespace) -> int:
@@ -369,16 +417,7 @@ def _cmd_frames(args: argparse.Namespace) -> int:
 
     from . import frames as _frames
     from . import mac as _mac
-    rec = Recording.open(args.recording)
-    p = _frames.Params(channel=args.channel, symbol_rate=args.symbol_rate,
-                       mod_index=args.mod_index, max_preamble_octets=args.max_preamble_octets,
-                       sfd=int(args.sfd, 0), sender_clock=not args.no_sender_clock,
-                       ack_window_us=args.ack_window_us, retry_window_s=args.retry_window_s)
-    meter = _Meter("frames")
-    try:
-        res = _frames.decode_all(rec, p, meter)
-    finally:
-        meter.close()
+    rec, p, res = _decode_frames(args)
     fs = rec.sample_rate
     w = csv.writer(sys.stdout, lineterminator="\n")
     w.writerow(FRAME_COLUMNS + (["psdu"] if args.hex else []))
@@ -406,7 +445,7 @@ def _cmd_frames(args: argparse.Namespace) -> int:
             "%.2f" % (100 * q.crossing_max)] + ["%.1f" % (100 * v) for v in (
                 q.deviation_mean, q.deviation_run, q.deviation_isolated, q.deviation_p1,
                 q.deviation_p99)] + ["%.2f" % q.preamble_octets]
-        row.append(";".join(f.out_of_spec))
+        row += [";".join(f.out_of_spec), f.sender]
         if args.hex:
             row.append(f.psdu.hex())
         w.writerow(row)
@@ -579,6 +618,25 @@ def _ack_args(s: argparse.ArgumentParser) -> None:
                    help="AIFS to compare with (default 1000 us, SUN PHYs)")
 
 
+def _frame_args(s: argparse.ArgumentParser) -> None:
+    """The options of rfh frames and rfh senders."""
+    s.add_argument("recording", help="any file name of the recording, or its base")
+    s.add_argument("--channel", type=_number, required=True, help="channel frequency")
+    s.add_argument("--symbol-rate", type=_number, required=True, help="symbols per second")
+    s.add_argument("--mod-index", type=float, required=True, help="modulation index")
+    s.add_argument("--max-preamble-octets", type=int, default=32,
+                   help="longest preamble to search (default 32)")
+    s.add_argument("--sfd", default="0x904E", help="SFD as sent (default 0x904E, uncoded)")
+    s.add_argument("--no-sender-clock", action="store_true",
+                   help="read with the nominal symbol period, not the one recovered from the "
+                   "frame")
+    s.add_argument("--ack-window-us", type=float, default=3000.0,
+                   help="longest time from the end of a frame to the start of its Ack "
+                   "(default 3000 us; the standard leaves it to the implementation)")
+    s.add_argument("--retry-window-s", type=float, default=1.0,
+                   help="longest time between two tries of a frame (default 1 s)")
+
+
 def _detection_args(s: argparse.ArgumentParser) -> None:
     s.add_argument("recording", help="any file name of the recording, or its base")
     s.add_argument("--channel", type=_number, help="channel frequency, moved to 0 Hz")
@@ -680,23 +738,14 @@ def _parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("frames", help="every SUN FSK frame of a recording read whole: PHR, "
                        "FCS and MAC header (type, sequence number, addresses), as CSV")
-    s.add_argument("recording", help="any file name of the recording, or its base")
-    s.add_argument("--channel", type=_number, required=True, help="channel frequency")
-    s.add_argument("--symbol-rate", type=_number, required=True, help="symbols per second")
-    s.add_argument("--mod-index", type=float, required=True, help="modulation index")
-    s.add_argument("--max-preamble-octets", type=int, default=32,
-                   help="longest preamble to search (default 32)")
-    s.add_argument("--sfd", default="0x904E", help="SFD as sent (default 0x904E, uncoded)")
-    s.add_argument("--no-sender-clock", action="store_true",
-                   help="read with the nominal symbol period, not the one recovered from the "
-                   "frame")
-    s.add_argument("--ack-window-us", type=float, default=3000.0,
-                   help="longest time from the end of a frame to the start of its Ack "
-                   "(default 3000 us; the standard leaves it to the implementation)")
-    s.add_argument("--retry-window-s", type=float, default=1.0,
-                   help="longest time between two tries of a frame (default 1 s)")
+    _frame_args(s)
     s.add_argument("--hex", action="store_true", help="add the PSDU in hexadecimal")
     s.set_defaults(func=_cmd_frames)
+
+    s = sub.add_parser("senders", help="what each sender did in a recording: frames, retries, "
+                       "Acks missing, sequence numbers skipped, duty cycle, clocks, as CSV")
+    _frame_args(s)
+    s.set_defaults(func=_cmd_senders)
 
     s = sub.add_parser("listen", help="Ack timing live, on the samples that another program "
                        "sends over UDP (SDR++ with its IQ exporter), as CSV")

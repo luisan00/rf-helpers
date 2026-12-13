@@ -179,6 +179,44 @@ class TestLinks(Base):
         self.assertEqual(self.decode(x, ack_window_us=5000).frames[0].acked, True)
 
 
+class TestSenders(Base):
+    def test_senders(self):
+        name = {B: "12:11:10:0f:0e:0d:0c:0b", A: "08:07:06:05:04:03:02:01"}
+        bad = bytearray(data_frame(11, b"e"))
+        bad[-1] ^= 0xFF
+        items = [(2, data_frame(7, b"a")), (1, ack_frame(7)),                  # B, acked by A
+                 (5, data_frame(9, b"b")),                                      # B skips 8
+                 (6, data_frame(9, b"b")), (1, ack_frame(9)),                   # its retry
+                 (5, data_frame(3, b"c", src=A, dst=B)), (1, ack_frame(3)),    # A, acked by B
+                 (5, data_frame(2, b"d", src=A, dst=B)), (1, ack_frame(2)),    # A goes back
+                 (5, bytes(bad))]                                  # a wrong FCS: not counted
+        x = timeline(items)
+        res = self.decode(x)
+        self.assertEqual([f.sender for f in res.frames],
+                         [name[B], name[A], name[B], name[B], name[A], name[A], name[B],
+                          name[A], name[B], name[B]])
+        self.assertFalse(res.frames[-1].fcs_ok)
+        got = {s.name: s for s in frames.senders(res.frames, FS, len(x) / FS)}
+        b, a = got[name[B]], got[name[A]]
+        self.assertEqual((b.frames, b.types, b.retries, b.without_ack, b.seq_skipped,
+                          b.seq_back), (5, {"data": 3, "ack": 2}, 1, 1, 1, 0))
+        self.assertEqual((a.frames, a.types, a.retries, a.without_ack, a.seq_skipped,
+                          a.seq_back), (4, {"data": 2, "ack": 2}, 0, 0, 0, 1))
+        mine = [f for f in res.frames if f.sender == name[B] and f.fcs_ok]
+        airtime = sum(f.end - f.start for f in mine) / FS
+        self.assertAlmostEqual(b.airtime_s, airtime)
+        self.assertAlmostEqual(b.duty_cycle, airtime / (len(x) / FS))
+        self.assertAlmostEqual(b.symbol_ppm, 0.0, delta=3 * b.symbol_ppm_err + 0.5)
+        self.assertLess(b.symbol_ppm_err, min(f.quality.symbol_ppm_err for f in mine))
+
+    def test_short_addresses_and_unknown(self):
+        fc = 1 | 1 << 6 | 2 << 10 | 1 << 12 | 2 << 14
+        body = fc.to_bytes(2, "little") + b"\x05\x23\x00\xff\xff\x34\x12" + b"hi"
+        short = body + mac.crc16(body).to_bytes(2, "little")
+        res = self.decode(timeline([(2, short), (5, ack_frame(5))]))
+        self.assertEqual([f.sender for f in res.frames], ["0x1234/0x0023", "?"])
+
+
 class TestQuality(Base):
     """The modulation of frames with known faults, against the limits of the standard."""
 
@@ -266,6 +304,19 @@ class TestCli(Base):
         self.assertEqual((r["preamble_octets"], r["out_of_spec"]), ("8.00", ""))
         self.assertLess(abs(float(r["symbol_ppm"])), 15)
         self.assertIn("modulation of 2 frames", err.getvalue())
+        self.assertEqual(r["sender"], "12:11:10:0f:0e:0d:0c:0b")
+
+    def test_senders(self):
+        write(self.base, timeline([(2, data_frame(7, b"a")), (1, ack_frame(7))]), FS, FC)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(main(["senders", self.base, "--channel", "865.225M",
+                                   "--symbol-rate", "200k", "--mod-index", "1"]), 0)
+        rows = list(csv.DictReader(io.StringIO(out.getvalue())))
+        self.assertEqual([(r["sender"], r["frames"], r["types"]) for r in rows],
+                         [("12:11:10:0f:0e:0d:0c:0b", "1", "data 1"),
+                          ("08:07:06:05:04:03:02:01", "1", "ack 1")])
+        self.assertIn("2 senders in", err.getvalue())
 
 
 if __name__ == "__main__":

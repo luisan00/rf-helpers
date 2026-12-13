@@ -15,6 +15,11 @@ its error, and the deviation of the symbols between equal ones and between unlik
 noise of single symbols can pass the limits of the eye mask while the transmitter does
 not).
 
+Each frame is put to its sender: its source address, or for an Ack the destination of the
+frame it answers. senders() sums up each one: frames, retries, Acks missing, sequence
+numbers skipped (frames the SDR did not see, or that were never sent), time on the air and
+duty cycle, and its clocks and modulation over all its frames.
+
 Then the frames are linked as 6.6.3.4 tells: a frame that asks for an Ack has one when the
 first Ack that starts within ack_window_us of its end has its sequence number (the standard
 leaves that time to the implementation). A retry is the same PSDU, octet for octet, sent
@@ -73,6 +78,7 @@ class Decoded:
     acked_before: bool = False    # a try before it had its Ack on the air
     quality: Quality | None = None
     out_of_spec: list = field(default_factory=list)     # limits of the standard not met
+    sender: str = "?"             # its source address, or for an Ack the one it answers
 
     @property
     def asks_ack(self) -> bool:
@@ -127,7 +133,85 @@ def decode_all(rec: Recording, p: Params, progress: Progress | None = None) -> R
         d.out_of_spec = out_of_spec(d, p)
         res.frames.append(d)
     link(res.frames, rec.sample_rate, p)
+    for f in res.frames:
+        h = f.header
+        if h is not None and h.src is not None:
+            f.sender = mac.address(h.src, h.src_mode)
+            if h.src_mode == 2:                     # a short address means something in a PAN
+                pan = h.src_pan if h.src_pan is not None else h.dst_pan
+                f.sender += "" if pan is None else "/0x%04x" % pan
+    for f in res.frames:
+        if f.ack is not None and f.header.dst is not None:
+            name = mac.address(f.header.dst, f.header.dst_mode)
+            if f.header.dst_mode == 2 and f.header.dst_pan is not None:
+                name += "/0x%04x" % f.header.dst_pan
+            res.frames[f.ack].sender = name
     return res
+
+
+@dataclass
+class Sender:
+    """What one sender did in a recording."""
+
+    name: str
+    frames: int
+    types: Counter                # frames by type, Acks included
+    retries: int                  # tries after the first
+    without_ack: int              # frames that asked for an Ack and had none
+    seq_skipped: int              # sequence numbers skipped between its frames
+    seq_back: int                 # times the sequence number went back
+    octets: int                   # PSDU octets sent
+    airtime_s: float              # from the start of each burst to its last symbol
+    duty_cycle: float             # airtime over the length of the recording
+    carrier_ppm: float            # mean over its frames
+    symbol_ppm: float             # over its frames, weighted by their errors
+    symbol_ppm_err: float
+    deviation_run: float          # mean over its frames
+    deviation_isolated: float
+    power_db: float               # mean over its frames, over the floor
+    out_of_spec: Counter          # limits of the standard not met, by frames
+
+
+def senders(frames: list, fs: float, seconds: float) -> list:
+    """Each sender of frames (with a good FCS, or an Ack linked to its frame), the busiest
+    first; seconds is the length of the recording, for the duty cycle."""
+    by: dict = {}
+    for f in frames:
+        if f.fcs_ok:
+            by.setdefault(f.sender, []).append(f)
+    out = []
+    for name, fs_ in by.items():
+        seqs = [f.header.seq for f in fs_ if f.header is not None and f.header.type != 2
+                and f.header.seq is not None]                  # a retry skips nothing
+        skipped = back = 0
+        for a, b in zip(seqs, seqs[1:]):
+            d = (b - a) % 256
+            if 1 < d <= 128:
+                skipped += d - 1
+            elif d > 128:
+                back += 1
+        qs = [f.quality for f in fs_ if f.quality is not None]
+        w = [1 / q.symbol_ppm_err ** 2 for q in qs if q.symbol_ppm_err > 0]
+        sym = [q.symbol_ppm for q in qs if q.symbol_ppm_err > 0]
+        nan = float("nan")
+
+        def mean(values):
+            values = [v for v in values if not math.isnan(v)]
+            return sum(values) / len(values) if values else nan
+
+        airtime = sum(f.end - f.start for f in fs_) / fs
+        out.append(Sender(
+            name, len(fs_), Counter(f.header.type_name if f.header else "other" for f in fs_),
+            sum(1 for f in fs_ if f.attempt and f.attempt > 1),
+            sum(1 for f in fs_ if f.acked is False), skipped, back,
+            sum(f.length for f in fs_), airtime, airtime / seconds if seconds else nan,
+            mean([f.sender_ppm for f in fs_]),
+            sum(wi * s for wi, s in zip(w, sym)) / sum(w) if w else nan,
+            1 / math.sqrt(sum(w)) if w else nan,
+            mean([q.deviation_run for q in qs]), mean([q.deviation_isolated for q in qs]),
+            mean([f.power_db for f in fs_]),
+            Counter(name for f in fs_ for name in f.out_of_spec)))
+    return sorted(out, key=lambda s: -s.frames)
 
 
 def carrier_tolerance_ppm(rate: float, h: float, channel: float) -> float:
