@@ -229,7 +229,7 @@ def _print_skipped(skipped: Counter) -> None:
 
 
 def _cmd_listen(args: argparse.Namespace) -> int:
-    from .ack import CSV_COLUMNS, csv_row
+    from .ack import CSV_COLUMNS, check_lines, csv_row
     from .listen import PAUSE_S, AckStream, Recorder, Source
     channel = args.freq if args.channel is None else args.channel
     p = _ack_params(args, channel)
@@ -242,8 +242,13 @@ def _cmd_listen(args: argparse.Namespace) -> int:
     gaps: list = []
     status = sys.stderr.isatty() and not sys.stdout.isatty()
 
+    bad = [0, 0, 0]                   # sequence numbers, FCS of frames, FCS of Acks
+
     def show(x, index: int) -> None:
         gaps.append(x.gap_us)
+        bad[0] += x.seq_ok is False
+        bad[1] += not x.frame_fcs_ok
+        bad[2] += not x.ack_fcs_ok
         w.writerow(csv_row(x, (index + x.frame.sfd) / args.rate, p.aifs_us))
         sys.stdout.flush()
         if status:
@@ -288,6 +293,8 @@ def _cmd_listen(args: argparse.Namespace) -> int:
     if gaps:
         print("%d exchanges in %.1f s of samples, %s"
               % (len(gaps), n / args.rate, _ack_summary(gaps, p.aifs_us)), file=sys.stderr)
+        for line in check_lines(*bad):
+            print(line, file=sys.stderr)
     elif n:
         print("no exchanges in %.1f s of samples%s" % (n / args.rate, "" if stream.skipped else
               " (are the rate and the sample type right, and the channel at the centre?)"),
@@ -324,6 +331,11 @@ def _cmd_ack(args: argparse.Namespace) -> int:
     gaps = [x.gap_us for x in res.exchanges]
     if gaps:
         print("%d exchanges, %s" % (len(gaps), _ack_summary(gaps, p.aifs_us)), file=sys.stderr)
+        xs = res.exchanges
+        for line in _ack.check_lines(sum(x.seq_ok is False for x in xs),
+                                     sum(not x.frame_fcs_ok for x in xs),
+                                     sum(not x.ack_fcs_ok for x in xs)):
+            print(line, file=sys.stderr)
     else:
         print("no exchanges", file=sys.stderr)
     _print_skipped(Counter(s.why for s in res.skipped))

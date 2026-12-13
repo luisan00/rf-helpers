@@ -24,7 +24,7 @@ import csv
 import math
 import threading
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -227,6 +227,8 @@ class LastExchange:
     ack_dbfs: float               # level of the Ack just after its start
     sender_ppm: float
     frame_length: int
+    frame_seq: int | None = None
+    ack_seq: int | None = None
 
 
 @dataclass
@@ -244,6 +246,7 @@ class AckSnapshot:
     cuts: int                     # places where the SDR lost samples
     error: str | None             # the measurement stopped on it
     last: LastExchange | None
+    checks: list = field(default_factory=list)   # sequence numbers and FCS, see ack
 
 
 class LiveAck:
@@ -286,6 +289,7 @@ class LiveAck:
         self._error = None
         self._last = None
         self._stats = (0, float("nan"), float("nan"), float("nan"))   # count, median, min, max
+        self._bad = [0, 0, 0]             # sequence numbers, FCS of frames, FCS of Acks
         self._thread = threading.Thread(target=self._run, name="rfh-ack", daemon=True)
         self._thread.start()
 
@@ -347,6 +351,9 @@ class LiveAck:
             self._gaps.append(x.gap_us)
             self._rows.append(row)
             self._last = last
+            self._bad[0] += x.seq_ok is False
+            self._bad[1] += not x.frame_fcs_ok
+            self._bad[2] += not x.ack_fcs_ok
 
     def _zoom(self, w: np.ndarray, x: _ack.Exchange) -> LastExchange:
         fs = self.rate
@@ -372,7 +379,7 @@ class LiveAck:
                             10 * np.log10(p[:m].reshape(-1, k).mean(axis=1) + 1e-20),
                             x.gap_us, level(-150.0, -10.0),
                             level(x.gap_us + 10.0, x.gap_us + 150.0), x.sender_ppm,
-                            x.frame.length)
+                            x.frame.length, x.frame_seq, x.ack_seq)
 
     def snapshot(self) -> AckSnapshot:
         with self._lock:
@@ -382,10 +389,11 @@ class LiveAck:
                 self._stats = (len(g), float(np.median(g)), float(g.min()), float(g.max()))
             count, median, low, high = self._stats
             last, skipped, error = self._last, dict(self._skipped), self._error
+            checks = _ack.check_lines(*self._bad)
         with self._cond:
             behind, cuts = self._behind / self.rate, self._cuts
         return AckSnapshot(recent[:, 0], recent[:, 1], count, median, low, high, skipped,
-                           behind, cuts, error, last)
+                           behind, cuts, error, last, checks)
 
     def write_csv(self, path: str) -> int:
         """Every exchange so far as CSV (the columns of rfh ack); returns how many."""

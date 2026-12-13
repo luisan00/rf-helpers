@@ -479,8 +479,13 @@ def make_window(module=None):
                 z = a.last
                 self.c_last.setData(z.t_us, z.power_dbfs)
                 self.l_start.setValue(z.gap_us)
-                self.p_last.setTitle("Last exchange: %.1f us, frame %.1f dBFS, Ack %.1f dBFS, "
-                                     "sender %+.1f ppm" % (z.gap_us, z.frame_dbfs,
+                seq = ""
+                if z.frame_seq is not None:
+                    seq = ", seq %d" % z.frame_seq
+                    if z.ack_seq is not None and z.ack_seq != z.frame_seq:
+                        seq += " but Ack seq %d" % z.ack_seq
+                self.p_last.setTitle("Last exchange%s: %.1f us, frame %.1f dBFS, Ack %.1f dBFS, "
+                                     "sender %+.1f ppm" % (seq, z.gap_us, z.frame_dbfs,
                                                            z.ack_dbfs, z.sender_ppm))
             lines = []
             if a.count:
@@ -489,6 +494,7 @@ def make_window(module=None):
                                        a.median_us - aifs))
             else:
                 lines.append("no Acks yet")
+            lines += a.checks
             for why, n in sorted(a.skipped.items()):
                 lines.append("skipped, %s: %d" % (why, n))
             if a.behind_s:

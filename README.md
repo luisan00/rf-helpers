@@ -54,7 +54,7 @@ rfh info <grabación>             resumen de una grabación
 rfh convert <grabación> <copia>  copia, entera o un trozo, en SigMF conforme o en WAV para SDR++
 rfh bursts <grabación>           ráfagas, en CSV
 rfh envelope <grabación>         envolvente de potencia, en CSV
-rfh ack <grabación> ...          tiempo del ACK en SUN FSK, en CSV
+rfh ack <grabación> ...          tiempo del ACK en SUN FSK y si es el de su trama, en CSV
 rfh frames <grabación> ...       cada trama entera: tipo, secuencia, direcciones y si el FCS cuadra, en CSV
 rfh csma <grabación> ...         retardo tras cada ventana ocupada, en CSV
 rfh csma-model ...               probabilidad de abandonar y ajuste del modelo

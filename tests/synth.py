@@ -80,14 +80,19 @@ def exchange(fs: float, fc: float, channel: float, rate: float, h: float, *,
              frame_octets: int = 30, frame_preamble: int = 8, ack_octets: int = 7,
              ack_preamble: int = 5, gap_us: float = 1000.0, start_us: float = 1000.0,
              sender_ppm: float = 0.0, amp: float = 0.5, noise: float = 0.01,
-             tail_us: float = 1000.0, seed: int = 5) -> tuple:
+             tail_us: float = 1000.0, seed: int = 5, frame_psdu: bytes | None = None,
+             ack_psdu: bytes | None = None, fcs_16: bool = False,
+             whiten: bool = False) -> tuple:
     """Samples of an SDR at fc that sees, on channel, a frame from a sender whose clock is
     sender_ppm fast and its Ack, which starts gap_us after the last symbol of the frame.
-    Returns the samples, the last symbol end and the first Ack symbol (fractional samples)."""
+    The PSDUs are random octets unless given. Returns the samples, the last symbol end and
+    the first Ack symbol (fractional samples)."""
     rng = np.random.default_rng(seed)
     T = fs / rate
-    fb = ppdu_bits(frame_octets, frame_preamble, rng)
-    ab = ppdu_bits(ack_octets, ack_preamble, rng)
+    fb = ppdu_bits(frame_octets, frame_preamble, rng, psdu=frame_psdu, fcs_16=fcs_16,
+                   whiten=whiten)
+    ab = ppdu_bits(ack_octets, ack_preamble, rng, psdu=ack_psdu, fcs_16=fcs_16,
+                   whiten=whiten)
     t_frame = start_us * fs / 1e6 + 0.37                    # off the sample grid on purpose
     period = T / (1 + sender_ppm * 1e-6)
     end = t_frame + len(fb) * period

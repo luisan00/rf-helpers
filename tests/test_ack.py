@@ -10,7 +10,7 @@ import unittest
 
 import numpy as np
 
-from rf_helpers import ack
+from rf_helpers import ack, mac
 from rf_helpers.cli import main
 from rf_helpers.sigmf import Recording
 
@@ -147,6 +147,92 @@ class TestCli(Base):
         self.assertEqual((rows[0]["frame_length"], rows[0]["ack_length"]), ("30", "7"))
         self.assertIn("1 exchanges", err.getvalue())
         self.assertIn("-1.9 us from AIFS", err.getvalue())
+
+    def test_sequence_in_the_summary(self):
+        x, _, _ = exchange(FS, FC, CH, 200e3, 1.0, frame_psdu=data(7), ack_psdu=imm_ack(8),
+                           fcs_16=True, whiten=True)
+        write(self.base, x, FS, FC)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            main(["ack", self.base, "--channel", "865.225M", "--symbol-rate", "200k",
+                  "--mod-index", "1", "--ack-preamble-octets", "5"])
+        r = list(csv.DictReader(io.StringIO(out.getvalue())))[0]
+        self.assertEqual((r["frame_seq"], r["ack_seq"], r["seq_ok"], r["frame_fcs_ok"],
+                          r["ack_fcs_ok"]), ("7", "8", "0", "1", "1"))
+        self.assertIn("1 Ack with another sequence number than its frame", err.getvalue())
+        self.assertNotIn("FCS wrong", err.getvalue())
+
+
+def mac_frame(fc, rest, fcs_16=True):
+    body = fc.to_bytes(2, "little") + rest
+    n = 2 if fcs_16 else 4
+    return body + (mac.crc16(body) if fcs_16 else mac.crc32(body)).to_bytes(n, "little")
+
+
+def data(seq, ar=True):
+    """A data frame as RIOT sends: PAN ID compression, extended addresses."""
+    fc = 1 | (1 << 5 if ar else 0) | 1 << 6 | 3 << 10 | 1 << 12 | 3 << 14
+    return mac_frame(fc, bytes([seq]) + b"\x23\x00" + bytes(range(1, 17)) + b"ping")
+
+
+def imm_ack(seq):
+    return mac_frame(2, bytes([seq]))
+
+
+class TestSequence(Base):
+    def measure_pair(self, frame, ack, whiten=True):
+        return self.measure(200e3, 1.0, frame_psdu=frame, ack_psdu=ack, fcs_16=True,
+                            whiten=whiten)[0]
+
+    def test_ack_of_its_frame(self):
+        for whiten in (True, False):
+            res = self.measure_pair(data(7), imm_ack(7), whiten)
+            x = res.exchanges[0]
+            self.assertEqual((x.frame_seq, x.ack_seq, x.seq_ok, x.frame_fcs_ok, x.ack_fcs_ok),
+                             (7, 7, True, True, True))
+            self.assertAlmostEqual(x.gap_us, 1000.0, delta=0.1)
+            self.assertEqual(ack.csv_row(x, 0.0, 1000.0)[-5:], [7, 7, 1, 1, 1])
+
+    def test_ack_of_another_frame(self):
+        x = self.measure_pair(data(7), imm_ack(8)).exchanges[0]
+        self.assertEqual((x.frame_seq, x.ack_seq, x.seq_ok), (7, 8, False))
+        self.assertEqual(ack.check_lines(1, 0, 0),
+                         ["1 Ack with another sequence number than its frame"])
+
+    def test_damaged_ack_still_timed(self):
+        bad = bytearray(imm_ack(7))
+        bad[2] ^= 0x01                         # the sequence number, so the FCS fails
+        x = self.measure_pair(data(7), bytes(bad)).exchanges[0]
+        self.assertEqual((x.frame_fcs_ok, x.ack_fcs_ok, x.ack_seq, x.seq_ok),
+                         (True, False, 6, None))           # not told as another frame's
+        self.assertAlmostEqual(x.gap_us, 1000.0, delta=0.1)
+        self.assertEqual(ack.csv_row(x, 0.0, 1000.0)[-5:], [7, 6, "", 1, 0])
+        self.assertEqual(ack.check_lines(0, 0, 1), ["FCS wrong on 0 frames and 1 Acks, "
+                                                    "timed anyway"])
+
+    def test_each_read_on_its_own_clock(self):
+        """The frame comes from a sender 60 ppm fast and the Ack from one on time: read on the
+        clock of the frame, the last symbols of a long Ack would be most of a symbol off.
+        Quiet before and after, so the channel is not busy more than 90 % of the time."""
+        rng = np.random.default_rng(4)
+        frame = data(7)[:-2] + rng.integers(0, 256, 2000, np.uint8).tobytes()
+        frame = mac_frame(int.from_bytes(frame[:2], "little"), frame[2:])
+        long_ack = mac_frame(2, bytes([7]) + rng.integers(0, 256, 1500, np.uint8).tobytes())
+        res, _, _ = self.measure(50e3, 1.0, frame_psdu=frame, ack_psdu=long_ack,
+                                 fcs_16=True, whiten=True, sender_ppm=60.0,
+                                 start_us=60e3, tail_us=60e3)
+        x = res.exchanges[0]
+        self.assertAlmostEqual(x.sender_ppm, 60.0, delta=1.5)
+        self.assertEqual((x.frame_fcs_ok, x.ack_fcs_ok, x.seq_ok), (True, True, True))
+
+    def test_not_an_exchange(self):
+        short = mac_frame(1 | 2 << 10 | 1 << 12, b"\x09\x23\x00\xff\xff")   # a data frame
+        res = self.measure_pair(data(7), short)
+        self.assertEqual(res.exchanges, [])
+        self.assertEqual([s.why for s in res.skipped],
+                         ["the frame after it is a data frame, not an Ack"])
+        res = self.measure_pair(data(7, ar=False), imm_ack(7))
+        self.assertEqual([s.why for s in res.skipped], ["the frame asks for no Ack"])
 
 
 if __name__ == "__main__":

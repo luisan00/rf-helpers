@@ -12,6 +12,7 @@ import numpy as np
 from rf_helpers import ack
 from rf_helpers.live import LiveAck, LiveView
 
+from .synth import exchange
 from .test_listen import CH, FC, FS, FRAME, stream
 
 RATE, CENTER, FFT = 4e6, 868e6, 2048
@@ -204,6 +205,21 @@ class TestLiveAck(unittest.TestCase):
                 rows = list(csv.DictReader(f))
         self.assertEqual(list(rows[0]), ack.CSV_COLUMNS)
         self.assertAlmostEqual(float(rows[3]["gap_us"]), 970.0, delta=0.2)
+
+    def test_sequence_numbers(self):
+        """An Ack with the sequence number of another frame shows in the checks."""
+        from .test_ack import data, imm_ack
+        from .test_listen import noise
+        rng = np.random.default_rng(3)
+        parts = [noise(int(0.12 * FS), rng)]
+        for seq, ack_seq in ((1, 1), (2, 9), (3, 3)):
+            x = exchange(FS, FC, CH, 200e3, 1.0, frame_psdu=data(seq),
+                         ack_psdu=imm_ack(ack_seq), fcs_16=True, whiten=True, seed=seq)[0]
+            parts += [x, noise(int(0.12 * FS), rng)]
+        _, s = self.measure([np.concatenate(parts)])
+        self.assertEqual(s.count, 3)
+        self.assertEqual(s.checks, ["1 Ack with another sequence number than its frame"])
+        self.assertEqual((s.last.frame_seq, s.last.ack_seq), (3, 3))
 
     def test_why_not_measured(self):
         x = stream(self.GAPS)
