@@ -46,6 +46,8 @@ PRIVATE = ("serial", "label", "part_id", "partid", "uuid", "addr", "name")
 
 # on_block(index of the first sample in the file, samples as complex64 full scale 1)
 BlockCallback = Callable[[int, np.ndarray], None]
+# on_gap(index of the first sample in the file after samples the SDR lost), before its block
+GapCallback = Callable[[int], None]
 
 
 def soapy():
@@ -147,7 +149,7 @@ class Capture:
 
     def start(self, base: str | None, seconds: float | None = None,
               on_block: BlockCallback | None = None, description: str | None = None,
-              force: bool = False) -> None:
+              force: bool = False, on_gap: GapCallback | None = None) -> None:
         """record() in a thread; status() and wait() tell how and when it ends. With base
         None nothing is written, the blocks only go to on_block (a live view)."""
         if self._thread is not None and self._thread.is_alive():
@@ -156,7 +158,7 @@ class Capture:
 
         def body() -> None:
             try:
-                self._record(base, seconds, None, on_block, description, force)
+                self._record(base, seconds, None, on_block, description, force, on_gap)
             except Exception:       # kept in status().error
                 pass
 
@@ -187,15 +189,16 @@ class Capture:
 
     def record(self, base: str, seconds: float | None = None, progress: Progress | None = None,
                on_block: BlockCallback | None = None, description: str | None = None,
-               force: bool = False) -> str:
+               force: bool = False, on_gap: GapCallback | None = None) -> str:
         """Record to <base>.sigmf-data/-meta for seconds, or until stop(); returns the
-        path of the metadata. progress is called with samples done and samples asked."""
+        path of the metadata. progress is called with samples done and samples asked.
+        on_block gets every block, and on_gap the places where the SDR lost samples."""
         self._stop.clear()
-        return self._record(base, seconds, progress, on_block, description, force)
+        return self._record(base, seconds, progress, on_block, description, force, on_gap)
 
     def _record(self, base: str | None, seconds: float | None, progress: Progress | None,
                 on_block: BlockCallback | None, description: str | None,
-                force: bool) -> str | None:
+                force: bool, on_gap: GapCallback | None = None) -> str | None:
         """The loop of record() and start(). Without base nothing is written: the blocks
         only go to on_block (a live view) and None is returned."""
         data_path = meta_path = None
@@ -231,7 +234,7 @@ class Capture:
             dev.activateStream(stream)
             meta["captures"][0]["core:datetime"] = utc_now()
             timed = self._loop(S, dev, stream, buf, out, meta, rate, freq, full, total,
-                               progress, on_block)
+                               progress, on_block, on_gap)
             meta["global"]["rfh:integrity"] = (INTEGRITY_TIMESTAMPS if hw_time and timed
                                                else INTEGRITY_OVERFLOWS)
         except BaseException as e:
@@ -279,7 +282,7 @@ class Capture:
                 dev.setGain(RX, ch, float(value))
 
     def _loop(self, S, dev, stream, buf, out, meta, rate, freq, full, total, progress,
-              on_block) -> bool:
+              on_block, on_gap=None) -> bool:
         """Read until done; returns True when every block had a hardware time."""
         caps = meta["captures"]
         n = 0                     # samples written
@@ -316,6 +319,8 @@ class Capture:
                                  "core:frequency": freq})
                     lost += max(0, when - at)
                     at = when
+                    if on_gap is not None:
+                        on_gap(n)
                 pending = False
             else:
                 timed = False
@@ -323,6 +328,8 @@ class Capture:
                     caps.append({"core:sample_start": n, "core:global_index": at,
                                  "core:frequency": freq, "rfh:discontinuity": True})
                     pending = False
+                    if on_gap is not None:
+                        on_gap(n)
             block = buf[:2 * k]
             if out is not None:
                 block.astype(block.dtype.newbyteorder("<"), copy=False).tofile(out)

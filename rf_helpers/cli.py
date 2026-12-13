@@ -217,16 +217,6 @@ def _ack_params(args: argparse.Namespace, channel: float):
                        sender_clock=not args.no_sender_clock, aifs_us=args.aifs_us)
 
 
-_ACK_COLUMNS = ["frame_s", "frame_length", "frame_fcs", "sender_ppm", "ack_length", "gap_us",
-                "from_aifs_us", "anchored", "run"]
-
-
-def _ack_row(x, frame_s: float, aifs_us: float) -> list:
-    return ["%.9f" % frame_s, x.frame.length, 16 if x.frame.fcs_16 else 32,
-            "%.2f" % x.sender_ppm, x.ack.length, "%.3f" % x.gap_us,
-            "%+.3f" % (x.gap_us - aifs_us), int(x.anchored), x.run]
-
-
 def _ack_summary(gaps: list, aifs_us: float) -> str:
     mid = statistics.median(gaps)
     return ("last symbol to first Ack symbol median %.1f us (min %.1f, max %.1f), %+.1f us "
@@ -239,6 +229,7 @@ def _print_skipped(skipped: Counter) -> None:
 
 
 def _cmd_listen(args: argparse.Namespace) -> int:
+    from .ack import CSV_COLUMNS, csv_row
     from .listen import PAUSE_S, AckStream, Recorder, Source
     channel = args.freq if args.channel is None else args.channel
     p = _ack_params(args, channel)
@@ -246,14 +237,14 @@ def _cmd_listen(args: argparse.Namespace) -> int:
     print("listening on UDP port %d for %s samples at %g MS/s, channel %.6f MHz"
           % (src.port, args.type, args.rate / 1e6, channel / 1e6), file=sys.stderr)
     w = csv.writer(sys.stdout, lineterminator="\n")
-    w.writerow(_ACK_COLUMNS)
+    w.writerow(CSV_COLUMNS)
     sys.stdout.flush()
     gaps: list = []
     status = sys.stderr.isatty() and not sys.stdout.isatty()
 
     def show(x, index: int) -> None:
         gaps.append(x.gap_us)
-        w.writerow(_ack_row(x, (index + x.frame.sfd) / args.rate, p.aifs_us))
+        w.writerow(csv_row(x, (index + x.frame.sfd) / args.rate, p.aifs_us))
         sys.stdout.flush()
         if status:
             print("\r%d exchanges, last %.1f us " % (len(gaps), x.gap_us), end="",
@@ -327,9 +318,9 @@ def _cmd_ack(args: argparse.Namespace) -> int:
         meter.close()
     fs = rec.sample_rate
     w = csv.writer(sys.stdout, lineterminator="\n")
-    w.writerow(_ACK_COLUMNS)
+    w.writerow(_ack.CSV_COLUMNS)
     for x in res.exchanges:
-        w.writerow(_ack_row(x, rec.global_index(x.frame.sfd) / fs, p.aifs_us))
+        w.writerow(_ack.csv_row(x, rec.global_index(x.frame.sfd) / fs, p.aifs_us))
     gaps = [x.gap_us for x in res.exchanges]
     if gaps:
         print("%d exchanges, %s" % (len(gaps), _ack_summary(gaps, p.aifs_us)), file=sys.stderr)

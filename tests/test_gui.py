@@ -79,6 +79,36 @@ class TestLiveWindow(unittest.TestCase):
         w.stop()
         self.assertIsNone(w.cap)
 
+    def test_ack_timing(self):
+        """Exchanges on the channel: their gaps, the last one and the CSV."""
+        from .test_listen import stream
+        w = self.win
+        fake = FakeSoapy(stream([1000.0, 999.0, 1001.0], pad_ms=60.0), mtu=8192,
+                         endless=True)
+        w.module = fake
+        w._fill_devices()
+        self.assertEqual((w.freq.value(), w.ch.value()), (865.725, 865.225))
+        w.ack_on.setChecked(True)
+        self.assertFalse(w.ack_plots.isHidden())
+        w.start()
+        end = time.monotonic() + 15
+        while time.monotonic() < end and (w.ack is None or w.ack.snapshot().count < 4):
+            self.app.processEvents()
+            time.sleep(0.02)
+        w.refresh()
+        s = w.ack.snapshot()
+        self.assertGreaterEqual(s.count, 4)
+        self.assertIn("Acks, median 1000.0 us", w.ack_text.text())
+        self.assertEqual(len(w.c_gaps.getData()[0]), len(s.t_s))
+        self.assertIn("Last exchange", w.p_last.titleLabel.text)
+        self.assertAlmostEqual(w.l_start.value(), s.last.gap_us)
+        w.stop()
+        path = os.path.join(self.tmp.name, "ack.csv")
+        w.save_csv(path)
+        with open(path) as f:
+            self.assertGreaterEqual(len(f.readlines()), 5)
+        self.assertIn("written to ack.csv", (w.refresh(), w.ack_text.text())[1])
+
     def test_settings_restart(self):
         w = self.win
         w.start()

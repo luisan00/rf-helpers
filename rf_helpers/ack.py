@@ -62,6 +62,18 @@ class Exchange:
     anchored: bool            # the start of the Ack comes from its SFD
 
 
+# columns of the CSV of rfh ack, rfh listen and the live window
+CSV_COLUMNS = ["frame_s", "frame_length", "frame_fcs", "sender_ppm", "ack_length", "gap_us",
+               "from_aifs_us", "anchored", "run"]
+
+
+def csv_row(x: Exchange, frame_s: float, aifs_us: float) -> list:
+    """The CSV row of an exchange whose SFD is at frame_s seconds."""
+    return ["%.9f" % frame_s, x.frame.length, 16 if x.frame.fcs_16 else 32,
+            "%.2f" % x.sender_ppm, x.ack.length, "%.3f" % x.gap_us,
+            "%+.3f" % (x.gap_us - aifs_us), int(x.anchored), x.run]
+
+
 @dataclass
 class Skipped:
     """A burst and a shorter one after it, as a frame and its Ack, that are not measured."""

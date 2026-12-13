@@ -1,12 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-only
 """The live view: spectrum, waterfall, envelope and trigger, from synthetic blocks."""
 
+import csv
+import os
+import tempfile
 import threading
+import time
 import unittest
 
 import numpy as np
 
-from rf_helpers.live import LiveView
+from rf_helpers import ack
+from rf_helpers.live import LiveAck, LiveView
+
+from .test_listen import CH, FC, FS, FRAME, stream
 
 RATE, CENTER, FFT = 4e6, 868e6, 2048
 
@@ -156,6 +163,84 @@ class TestThreads(unittest.TestCase):
         t.join()
         self.assertEqual(errors, [])
         self.assertEqual(v.snapshot().samples, len(x))
+
+
+class TestLiveAck(unittest.TestCase):
+    GAPS = [1000.0, 998.0, 1002.5, 970.0]
+    PARAMS = ack.Params(CH, 200e3, 1.0, 5)
+
+    def measure(self, pieces, params=None, **kw):
+        a = LiveAck(FS, FC, params or self.PARAMS, **kw)
+        for p in pieces:
+            if p is None:
+                a.gap(0)
+            else:
+                a.feed(0, p.astype(np.complex64))
+        a.close()
+        return a, a.snapshot()
+
+    def test_gaps_and_last(self):
+        x = stream(self.GAPS)
+        a, s = self.measure(x[i:i + 65536] for i in range(0, len(x), 65536))
+        self.assertIsNone(s.error)
+        self.assertEqual(s.count, 4)
+        for got, want in zip(s.gap_us, self.GAPS):
+            self.assertAlmostEqual(got, want, delta=0.2)
+        self.assertAlmostEqual(s.median_us, 999.0, delta=0.2)
+        self.assertEqual((round(s.min_us), round(s.max_us)), (970, 1002))
+        self.assertTrue(np.all(np.diff(s.t_s) > 0.1))
+        z = s.last
+        self.assertAlmostEqual(z.gap_us, 970.0, delta=0.2)
+        self.assertAlmostEqual(z.frame_dbfs, 20 * np.log10(0.5), delta=0.5)
+        self.assertAlmostEqual(z.ack_dbfs, 20 * np.log10(0.5), delta=0.5)
+        self.assertEqual(z.frame_length, 30)
+        quiet = z.power_dbfs[(z.t_us > 100) & (z.t_us < z.gap_us - 100)]
+        self.assertLess(np.max(quiet), -20)                   # nothing in the gap
+        self.assertLess(z.t_us[0], -150)
+        self.assertGreater(z.t_us[-1], z.gap_us + 250)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ack.csv")
+            self.assertEqual(a.write_csv(path), 4)
+            with open(path) as f:
+                rows = list(csv.DictReader(f))
+        self.assertEqual(list(rows[0]), ack.CSV_COLUMNS)
+        self.assertAlmostEqual(float(rows[3]["gap_us"]), 970.0, delta=0.2)
+
+    def test_why_not_measured(self):
+        x = stream(self.GAPS)
+        _, s = self.measure([x], ack.Params(CH, 200e3, 1.0, 4))
+        self.assertEqual(s.count, 0)
+        self.assertEqual(s.skipped, {"Ack preamble of 5 octets, not the 4 given": 4})
+
+    def test_not_across_lost_samples(self):
+        x = stream(self.GAPS)
+        whole = self.measure([x])[1]
+        hole = int(whole.t_s[1] * FS + FRAME + 400e-6 * FS)    # between a frame and its Ack
+        _, s = self.measure([x[:hole], None, x[hole + 1200:]])
+        self.assertEqual((s.count, s.cuts), (3, 1))
+        for got, want in zip(s.gap_us, self.GAPS[:1] + self.GAPS[2:]):
+            self.assertAlmostEqual(got, want, delta=0.2)
+
+    def test_behind(self):
+        """When the measurement falls behind, blocks are left out and not crossed."""
+        a = LiveAck(FS, FC, self.PARAMS, backlog_s=0.05)
+        seen, go = [], threading.Event()
+
+        def slow(x, index, cut):
+            go.wait(10)
+            seen.append(cut)
+
+        a._stream.feed = slow
+        for _ in range(10):
+            a.feed(0, np.zeros(100_000, np.complex64))       # 25 ms each
+        time.sleep(0.05)
+        a.feed(0, np.zeros(1000, np.complex64))
+        go.set()
+        a.close()
+        s = a.snapshot()
+        self.assertGreater(s.behind_s, 0.1)
+        self.assertTrue(seen[-1])                             # the block after them
+        self.assertEqual(seen.count(True), 1)
 
 
 if __name__ == "__main__":

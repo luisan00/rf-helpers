@@ -8,6 +8,9 @@ LiveView.feed() takes the blocks of a capture (the on_block of rf_helpers.captur
 capture thread, snapshot() returns copies for the display thread. Both are cheap and
 thread safe, so the display never holds the capture up.
 
+LiveAck measures the Ack timing of the stream (rf_helpers.ack) in a thread of its own, so
+neither the capture nor the display waits for it, and keeps the last exchange for a zoom.
+
 Levels are in dBFS: a full scale complex tone reads 0 dBFS in the spectrum and in the
 envelope. The envelope leaves out the DC offset of the receiver (a running mean) and can
 look at one channel only: moved to 0 Hz and low-passed by three boxcars of about its width
@@ -17,10 +20,17 @@ boxcar is 13 dB down).
 
 from __future__ import annotations
 
+import csv
+import math
 import threading
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
+
+from . import ack as _ack
+from .listen import AckStream
+from .sunfsk import Mode
 
 
 @dataclass
@@ -203,3 +213,186 @@ class LiveView:
             return Snapshot(self._freq.copy(), spec, peak, rows, self._per_line / self.rate,
                             t, 10 * np.log10(env + 1e-20), 10 * np.log10(floor + 1e-20)
                             if np.isfinite(floor) else float("nan"), held, self._samples)
+
+
+@dataclass
+class LastExchange:
+    """The last exchange measured, around the gap: the power of the channel from a little
+    before the end of the frame to a little after the start of the Ack."""
+
+    t_us: np.ndarray              # time of each point, us from the end of the frame
+    power_dbfs: np.ndarray
+    gap_us: float                 # first symbol of the Ack, us from the end of the frame
+    frame_dbfs: float             # level of the frame just before its end
+    ack_dbfs: float               # level of the Ack just after its start
+    sender_ppm: float
+    frame_length: int
+
+
+@dataclass
+class AckSnapshot:
+    """A copy of what the Ack measurement shows."""
+
+    t_s: np.ndarray               # times of the last exchanges in the stream (their SFD)
+    gap_us: np.ndarray            # and their gaps, last symbol to first Ack symbol (11.2.3)
+    count: int                    # exchanges since the start
+    median_us: float              # over all of them
+    min_us: float
+    max_us: float
+    skipped: dict                 # what looked like an exchange but was not measured, by why
+    behind_s: float               # samples left out because the measurement fell behind
+    cuts: int                     # places where the SDR lost samples
+    error: str | None             # the measurement stopped on it
+    last: LastExchange | None
+
+
+class LiveAck:
+    """The Ack timing of a stream at rate samples per second centred on center Hz, with the
+    parameters of rf_helpers.ack (channel, mode, Ack preamble...).
+
+    feed() and gap() are the on_block and on_gap of rf_helpers.capture: they only queue,
+    and a thread measures. When it falls behind by more than backlog_s of samples, the
+    blocks that come are left out, and counted, until it catches up. No measurement crosses
+    the samples left out, nor those the SDR lost. keep is how many exchanges snapshot()
+    returns; write_csv() writes all of them, as rfh ack does.
+    """
+
+    ZOOM_BEFORE_US = 200.0        # of the zoom, before the end of the frame
+    ZOOM_AFTER_US = 300.0         # and after the start of the Ack
+    ZOOM_POINTS = 1500
+
+    def __init__(self, rate: float, center: float, params: _ack.Params, keep: int = 500,
+                 backlog_s: float = 2.0):
+        self.rate, self.center, self.params = float(rate), float(center), params
+        self._shift = params.channel - self.center
+        if abs(self._shift) >= self.rate / 2:
+            raise ValueError("the channel is outside the band of the stream")
+        mode = Mode(params.symbol_rate, params.mod_index)
+        self._box = max(1, int(round(self.rate / (2 * (mode.deviation + mode.symbol_rate)))))
+        self._stream = AckStream(self.rate, self.center, params, self._exchange)
+        self._limit = int(backlog_s * self.rate)
+        self._cond = threading.Condition()
+        self._queue: deque = deque()
+        self._queued = 0                  # samples waiting
+        self._cut = False                 # the next block follows samples that are missing
+        self._closed = False
+        self._lock = threading.Lock()     # the results
+        self._recent: deque = deque(maxlen=int(keep))
+        self._gaps: list = []
+        self._rows: list = []
+        self._skipped: dict = {}
+        self._behind = 0
+        self._cuts = 0
+        self._error = None
+        self._last = None
+        self._stats = (0, float("nan"), float("nan"), float("nan"))   # count, median, min, max
+        self._thread = threading.Thread(target=self._run, name="rfh-ack", daemon=True)
+        self._thread.start()
+
+    def feed(self, index: int, x: np.ndarray) -> None:
+        """Take a block of samples (complex, full scale 1), in the capture thread."""
+        with self._cond:
+            if self._closed:
+                return
+            if self._queued + len(x) > self._limit:
+                self._behind += len(x)
+                self._cut = True
+                return
+            self._queue.append((x, self._cut))
+            self._cut = False
+            self._queued += len(x)
+            self._cond.notify()
+
+    def gap(self, index: int) -> None:
+        """The SDR lost samples before the next block."""
+        with self._cond:
+            self._cut = True
+            self._cuts += 1
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Measure what is queued and stop the thread."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify()
+        self._thread.join(timeout)
+
+    def _run(self) -> None:
+        try:
+            while True:
+                with self._cond:
+                    while not self._queue and not self._closed:
+                        self._cond.wait()
+                    if not self._queue:
+                        break
+                    x, cut = self._queue.popleft()
+                    self._queued -= len(x)
+                self._stream.feed(x, None, cut)
+                self._copy_skipped()
+            self._stream.finish()
+            self._copy_skipped()
+        except Exception as e:            # shown by snapshot()
+            with self._lock:
+                self._error = "%s: %s" % (type(e).__name__, e)
+
+    def _copy_skipped(self) -> None:
+        with self._lock:
+            self._skipped = dict(self._stream.skipped)
+
+    def _exchange(self, x: _ack.Exchange, lo: int) -> None:
+        t = (lo + x.frame.sfd) / self.rate
+        row = _ack.csv_row(x, t, self.params.aifs_us)
+        last = self._zoom(self._stream.window, x)
+        with self._lock:
+            self._recent.append((t, x.gap_us))
+            self._gaps.append(x.gap_us)
+            self._rows.append(row)
+            self._last = last
+
+    def _zoom(self, w: np.ndarray, x: _ack.Exchange) -> LastExchange:
+        fs = self.rate
+        a = max(0, int(x.frame_end - self.ZOOM_BEFORE_US * 1e-6 * fs))
+        b = min(len(w), int(math.ceil(x.ack_start + self.ZOOM_AFTER_US * 1e-6 * fs)))
+        y = w[a:b] - np.complex64(np.mean(w))            # the DC offset of the receiver
+        if self._shift:
+            n = np.arange(a, b, dtype=np.float64)
+            y = y * np.exp(-2j * np.pi * (self._shift / fs) * n).astype(np.complex64)
+        if self._box > 1:
+            y = np.convolve(y, np.ones(self._box) / self._box, mode="same")
+        p = (y.real ** 2 + y.imag ** 2).astype(np.float64)
+        t = (np.arange(a, b) - x.frame_end) / fs * 1e6
+
+        def level(lo_us: float, hi_us: float) -> float:
+            inside = p[(t > lo_us) & (t < hi_us)]
+            return 10 * math.log10(float(np.median(inside)) + 1e-20) if len(inside) \
+                else float("nan")
+
+        k = max(1, len(p) // self.ZOOM_POINTS)
+        m = len(p) // k * k
+        return LastExchange(t[:m].reshape(-1, k).mean(axis=1),
+                            10 * np.log10(p[:m].reshape(-1, k).mean(axis=1) + 1e-20),
+                            x.gap_us, level(-150.0, -10.0),
+                            level(x.gap_us + 10.0, x.gap_us + 150.0), x.sender_ppm,
+                            x.frame.length)
+
+    def snapshot(self) -> AckSnapshot:
+        with self._lock:
+            recent = np.array(self._recent, dtype=float).reshape(-1, 2)
+            if self._stats[0] != len(self._gaps):         # only when there are new ones
+                g = np.asarray(self._gaps)
+                self._stats = (len(g), float(np.median(g)), float(g.min()), float(g.max()))
+            count, median, low, high = self._stats
+            last, skipped, error = self._last, dict(self._skipped), self._error
+        with self._cond:
+            behind, cuts = self._behind / self.rate, self._cuts
+        return AckSnapshot(recent[:, 0], recent[:, 1], count, median, low, high, skipped,
+                           behind, cuts, error, last)
+
+    def write_csv(self, path: str) -> int:
+        """Every exchange so far as CSV (the columns of rfh ack); returns how many."""
+        with self._lock:
+            rows = list(self._rows)
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f, lineterminator="\n")
+            w.writerow(_ack.CSV_COLUMNS)
+            w.writerows(rows)
+        return len(rows)

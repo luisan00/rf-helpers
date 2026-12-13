@@ -221,6 +221,9 @@ class AckStream:
     The stream is cut in steps of step_s. Each is measured with before_s of the previous
     one and after_s of the next one, so the preamble of a frame that starts at the edge and
     its Ack are always inside; after_s has to hold the longest frame with its Ack.
+
+    While on_exchange runs, window holds the samples of the window, from position index:
+    the times of the exchange are fractional indexes of them.
     """
 
     def __init__(self, rate: float, freq: float, params: _ack.Params,
@@ -237,6 +240,7 @@ class AckStream:
         self.run = 0                          # gaps so far, the run of the exchanges to come
         self.count = 0
         self.skipped: Counter = Counter()     # exchanges not measured, by reason
+        self.window = np.zeros(0, np.complex64)
         self._last_skipped = -math.inf
 
     def feed(self, x: np.ndarray, index: int | None = None, cut: bool = False) -> None:
@@ -270,6 +274,7 @@ class AckStream:
         lo = max(self._at, self._next - self.before)
         w = self._buf[lo - self._at:end - self._at]
         res = _ack.measure(ArrayRecording(w, self.rate, self.freq), self.params)
+        self.window = w
         for x in res.exchanges:
             at = lo + x.frame.sfd             # it moves by a fraction between two windows
             if at > self._last + 1 and (last or at < self._next + self.step):

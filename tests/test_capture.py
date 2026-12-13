@@ -122,6 +122,19 @@ class TestLostSamples(Base):
         self.assertEqual(rec.global_index(700), 1200)
         self.assertTrue(np.allclose(rec.read(600, 300), x[1100:1400], atol=1e-6))
 
+    def test_where_samples_were_lost(self):
+        """on_gap tells where the samples lost were, before the block that follows them."""
+        for hw_time in (False, True):
+            calls = []
+            fake = FakeSoapy(signal(2500), formats=("CF32",), hw_time=hw_time,
+                             events={3: ("overflow", 500)})
+            Capture(self.st, fake).record(
+                self.base, 0.002, force=True, on_gap=lambda i: calls.append(("gap", i)),
+                on_block=lambda i, b: calls.append(("block", i)))
+            self.assertEqual(calls[:4], [("block", 0), ("block", 300), ("gap", 600),
+                                         ("block", 600)])
+            self.assertEqual([c for c in calls if c[0] == "gap"], [("gap", 600)])
+
     def test_timeouts_are_waited(self):
         Capture(self.st, FakeSoapy(signal(1000), events={2: ("timeout",), 3: ("timeout",)})
                 ).record(self.base, 0.0009)

@@ -7,6 +7,9 @@ the last burst. A button records to SigMF with the same settings, while the disp
 Changing a setting restarts the stream with it. The antenna port power stays off, as in
 rfh capture.
 
+It can also measure the Ack timing of SUN FSK exchanges on the channel, as rfh ack does:
+the gap of every exchange, a zoom on the last one and the CSV of all of them.
+
 It needs pyqtgraph and a Qt binding. PyQt6 is the one tried: python3-pyqt6 and
 pyqt6-dev-tools on Debian and Ubuntu (pyqtgraph imports PyQt6.uic), or pip install PyQt6.
 """
@@ -17,13 +20,17 @@ import os
 
 import numpy as np
 
+from . import ack as _ack
 from . import capture as _capture
-from .live import LiveView
+from .live import LiveAck, LiveView
 
 BLUE, GREY, TEXT = "#257de0", "#9c9c9c", "#666666"
 # light to dark blue, for the waterfall (sequential, one hue)
 RAMP = ("#ffffff", "#cce3fd", "#84b9f3", "#338ced", "#2370cd", "#1757ac", "#0e3d7e")
 HACKRF_GAINS = {"AMP": 0.0, "LNA": 16.0, "VGA": 20.0}
+# SUN FSK modes (symbol rate, modulation index), those of the cc13x2 driver of RIOT
+MODES = ((50e3, 0.5), (50e3, 1.0), (100e3, 0.5), (100e3, 1.0), (150e3, 0.5), (200e3, 0.5),
+         (200e3, 1.0), (300e3, 0.5))
 
 
 def _qt():
@@ -58,6 +65,8 @@ def make_window(module=None):
             self.module = module
             self.cap = None
             self.view = None
+            self.ack = None                    # the Ack measurement, kept after a stop
+            self._saved = ""                   # where its CSV went
             self.recording = None              # base of the recording in progress
             self.info = None
             self.gain_boxes = {}
@@ -141,6 +150,41 @@ def make_window(module=None):
             self.state.setWordWrap(True)
             form.addRow(self.state)
 
+            box = QtWidgets.QGroupBox("Ack timing, on the channel above")
+            af = QtWidgets.QFormLayout(box)
+            self.ack_on = QtWidgets.QCheckBox("Measure")
+            self.ack_on.toggled.connect(self._changed)
+            af.addRow(self.ack_on)
+            self.ack_mode = QtWidgets.QComboBox()
+            for rate, h in MODES:
+                self.ack_mode.addItem("%g ksym/s, index %g" % (rate / 1e3, h), (rate, h))
+            self.ack_mode.setCurrentIndex(MODES.index((200e3, 1.0)))
+            self.ack_mode.currentIndexChanged.connect(self._changed)
+            af.addRow("Mode", self.ack_mode)
+            self.ack_pre = QtWidgets.QSpinBox()
+            self.ack_pre.setRange(1, 64)
+            self.ack_pre.setValue(5)
+            self.ack_pre.setSuffix(" octets")
+            self.ack_pre.setToolTip("preamble of the Ack on the air; the cc13x2 driver of "
+                                    "RIOT sends 5 or 8, depending on the mode")
+            self.ack_pre.setKeyboardTracking(False)
+            self.ack_pre.valueChanged.connect(self._changed)
+            af.addRow("Ack preamble", self.ack_pre)
+            self.ack_aifs = QtWidgets.QDoubleSpinBox()
+            self.ack_aifs.setRange(0, 100000)
+            self.ack_aifs.setValue(1000)
+            self.ack_aifs.setSuffix(" us")
+            self.ack_aifs.setKeyboardTracking(False)
+            self.ack_aifs.valueChanged.connect(self._changed)
+            af.addRow("AIFS", self.ack_aifs)
+            self.ack_text = QtWidgets.QLabel("")
+            self.ack_text.setWordWrap(True)
+            af.addRow(self.ack_text)
+            save = QtWidgets.QPushButton("Save CSV")
+            save.clicked.connect(lambda: self.save_csv())
+            af.addRow(save)
+            form.addRow(box)
+
             plots = pg.GraphicsLayoutWidget()
             self.p_spec = plots.addPlot(row=0, col=0, title="Spectrum")
             self.p_spec.setLabel("bottom", "MHz")
@@ -171,13 +215,43 @@ def make_window(module=None):
             self.p_env.addItem(self.l_floor)
             self.p_env.addItem(self.l_trig)
 
+            self.ack_plots = pg.GraphicsLayoutWidget()
+            self.p_last = self.ack_plots.addPlot(row=0, col=0, title="Last exchange")
+            self.p_last.setLabel("bottom", "us from the end of the frame")
+            self.p_last.setLabel("left", "dBFS")
+            self.p_last.showGrid(x=True, y=True, alpha=0.25)
+            self.c_last = self.p_last.plot(pen=pg.mkPen(BLUE, width=2))
+            self.l_end = pg.InfiniteLine(0, angle=90, pen=dash)
+            self.l_start = pg.InfiniteLine(0, angle=90, pen=dash)
+            self.p_last.addItem(self.l_end)
+            self.p_last.addItem(self.l_start)
+            self.p_gaps = self.ack_plots.addPlot(row=0, col=1, title="Ack timing")
+            self.p_gaps.setLabel("bottom", "s")
+            self.p_gaps.setLabel("left", "us")
+            self.p_gaps.showGrid(x=True, y=True, alpha=0.25)
+            self.c_gaps = self.p_gaps.plot(pen=None, symbol="o", symbolSize=8,
+                                           symbolBrush=BLUE, symbolPen=pg.mkPen("w", width=2))
+            self.l_aifs = pg.InfiniteLine(1000, angle=0, pen=dash)
+            self.p_gaps.addItem(self.l_aifs)
+            self.ack_plots.setVisible(False)
+            self.ack_on.toggled.connect(self.ack_plots.setVisible)
+            right = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+            right.addWidget(plots)
+            right.addWidget(self.ack_plots)
+            right.setStretchFactor(0, 3)
+            right.setStretchFactor(1, 1)
+
             panel.setMinimumWidth(340)
+            scroll = QtWidgets.QScrollArea()
+            scroll.setWidget(panel)
+            scroll.setWidgetResizable(True)
+            scroll.setMinimumWidth(370)
             split = QtWidgets.QSplitter()
-            split.addWidget(panel)
-            split.addWidget(plots)
+            split.addWidget(scroll)
+            split.addWidget(right)
             split.setStretchFactor(1, 1)
             self.setCentralWidget(split)
-            self.resize(1200, 820)
+            self.resize(1200, 900)
 
         def _fill_devices(self):
             self.device.blockSignals(True)
@@ -263,11 +337,37 @@ def make_window(module=None):
             if ch is not None:
                 self.region.setRegion(((ch - bw / 2) / 1e6, (ch + bw / 2) / 1e6))
 
+        def ack_params(self):
+            rate, h = self.ack_mode.currentData()
+            return _ack.Params(channel=self.ch.value() * 1e6, symbol_rate=rate, mod_index=h,
+                               ack_preamble_octets=self.ack_pre.value(),
+                               aifs_us=self.ack_aifs.value())
+
+        def _new_ack(self, st):
+            if self.ack is not None:
+                self.ack.close()
+            self.ack = None
+            self._saved = ""
+            self.ack_plots.setVisible(self.ack_on.isChecked())
+            if self.ack_on.isChecked():
+                try:
+                    self.ack = LiveAck(st.rate, st.frequency, self.ack_params())
+                except ValueError as e:
+                    self.ack_text.setText("not measured: %s" % e)
+
         def start(self, base=None, force=False):
             st = self.settings()
             self._new_view(st)
+            self._new_ack(st)
             self.cap = _capture.Capture(st, module=self.module)
-            self.cap.start(base, on_block=self.view.feed, force=force)
+            view, ack = self.view, self.ack
+            if ack is None:
+                self.cap.start(base, on_block=view.feed, force=force)
+            else:
+                def both(index, x):
+                    view.feed(index, x)
+                    ack.feed(index, x)
+                self.cap.start(base, on_block=both, force=force, on_gap=ack.gap)
             self.recording = base
             self.run_btn.setText("Stop")
             self.rec_btn.setText("Stop recording" if base else "Record")
@@ -276,6 +376,8 @@ def make_window(module=None):
             if self.cap is not None:
                 self.cap.stop()
                 self.cap.wait(5)
+            if self.ack is not None:
+                self.ack.close()
             self.cap = None
             self.recording = None
             self.run_btn.setText("Start")
@@ -305,6 +407,18 @@ def make_window(module=None):
                 base = base[:-len(".sigmf-meta")]
             self.stop()
             self.start(base, force=True)
+
+        def save_csv(self, path=None):
+            if self.ack is None:
+                return
+            if not path:
+                path, _ = QtWidgets.QFileDialog.getSaveFileName(
+                    self, "Save the Ack timing", os.path.join(os.getcwd(), "ack.csv"),
+                    "CSV (*.csv)")
+                if not path:
+                    return
+            n = self.ack.write_csv(path)
+            self._saved = "%d exchanges written to %s" % (n, os.path.basename(path))
 
         def _changed(self, *_):
             if self.cap is not None:
@@ -353,6 +467,39 @@ def make_window(module=None):
                 self.l_floor.setValue(snap.floor_dbfs)
                 self.l_trig.setVisible(self.trigger.isChecked())
                 self.l_trig.setValue(snap.floor_dbfs + self.trigger_db.value())
+            if self.ack is not None:
+                self._show_ack(self.ack.snapshot())
+
+        def _show_ack(self, a):
+            aifs = self.ack.params.aifs_us
+            self.l_aifs.setValue(aifs)
+            if len(a.t_s):
+                self.c_gaps.setData(a.t_s, a.gap_us)
+            if a.last is not None:
+                z = a.last
+                self.c_last.setData(z.t_us, z.power_dbfs)
+                self.l_start.setValue(z.gap_us)
+                self.p_last.setTitle("Last exchange: %.1f us, frame %.1f dBFS, Ack %.1f dBFS, "
+                                     "sender %+.1f ppm" % (z.gap_us, z.frame_dbfs,
+                                                           z.ack_dbfs, z.sender_ppm))
+            lines = []
+            if a.count:
+                lines.append("%d Acks, median %.1f us (min %.1f, max %.1f), %+.1f us from "
+                             "AIFS" % (a.count, a.median_us, a.min_us, a.max_us,
+                                       a.median_us - aifs))
+            else:
+                lines.append("no Acks yet")
+            for why, n in sorted(a.skipped.items()):
+                lines.append("skipped, %s: %d" % (why, n))
+            if a.behind_s:
+                lines.append("left out %.1f s (the measurement fell behind)" % a.behind_s)
+            if a.cuts:
+                lines.append("the SDR lost samples %d times" % a.cuts)
+            if a.error:
+                lines.append("stopped: %s" % a.error)
+            if self._saved:
+                lines.append(self._saved)
+            self.ack_text.setText("\n".join(lines))
 
         def closeEvent(self, event):
             self.stop()
