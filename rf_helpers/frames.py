@@ -15,6 +15,12 @@ its error, and the deviation of the symbols between equal ones and between unlik
 noise of single symbols can pass the limits of the eye mask while the transmitter does
 not).
 
+Every frame but an Ack gets the interframe space before it (6.3.1): from the end of the last
+transmission of its sender, or of the Ack that one had, to its start. It has to be at least
+SIFS after an MPDU of up to aMaxSifsFrameSize (18) octets and LIFS after a longer one, that
+is max(macSifsPeriod, aTurnaroundTime) and max(macLifsPeriod, aTurnaroundTime), with 12 and
+40 symbols (11.1.4) and 1 ms in symbols, rounded up, for the SUN PHYs (Table 12-1).
+
 Each frame is put to its sender: its source address, or for an Ack the destination of the
 frame it answers. senders() sums up each one: frames, retries, Acks missing, sequence
 numbers skipped (frames the SDR did not see, or that were never sent), time on the air and
@@ -79,6 +85,8 @@ class Decoded:
     quality: Quality | None = None
     out_of_spec: list = field(default_factory=list)     # limits of the standard not met
     sender: str = "?"             # its source address, or for an Ack the one it answers
+    ifs_us: float | None = None   # from the end of the last transmission of its sender
+    ifs_min_us: float | None = None     # what 6.3.1 asks for after that transmission
 
     @property
     def asks_ack(self) -> bool:
@@ -146,7 +154,36 @@ def decode_all(rec: Recording, p: Params, progress: Progress | None = None) -> R
             if f.header.dst_mode == 2 and f.header.dst_pan is not None:
                 name += "/0x%04x" % f.header.dst_pan
             res.frames[f.ack].sender = name
+    spacing(res.frames, rec.sample_rate, p)
+    for f in res.frames:
+        if f.ifs_us is not None and f.ifs_us < f.ifs_min_us:
+            f.out_of_spec.append("IFS")
     return res
+
+
+def ifs_us(octets: int, symbol_rate: float) -> float:
+    """The shortest interframe space after an MPDU of that many octets (6.3.1, 11.1.4) for a
+    SUN PHY, whose aTurnaroundTime is 1 ms in symbols, rounded up (Table 12-1)."""
+    symbol = 1e6 / symbol_rate
+    turnaround = math.ceil(1e-3 * symbol_rate - 1e-9) * symbol
+    return max((12 if octets <= 18 else 40) * symbol, turnaround)
+
+
+def spacing(frames: list, fs: float, p: Params) -> None:
+    """Fill in the interframe space before each frame but an Ack, from the end of the last
+    transmission of its sender (or of the Ack it had)."""
+    last: dict = {}                    # sender: index of its last transmission
+    for i, f in enumerate(frames):
+        if not f.fcs_ok or f.sender == "?":
+            continue
+        k = last.get(f.sender)
+        if k is not None and f.header is not None and f.header.type != 2 and \
+                frames[k].run == f.run:
+            before = frames[k]
+            end = frames[before.ack].end if before.ack is not None else before.end
+            f.ifs_us = (f.start - end) / fs * 1e6
+            f.ifs_min_us = ifs_us(before.length, p.symbol_rate)
+        last[f.sender] = i
 
 
 @dataclass
@@ -170,6 +207,8 @@ class Sender:
     deviation_isolated: float
     power_db: float               # mean over its frames, over the floor
     out_of_spec: Counter          # limits of the standard not met, by frames
+    ifs_shortest_us: float        # the shortest interframe space before its frames
+    retry_after_us: tuple         # shortest and longest time from a try to the next
 
 
 def senders(frames: list, fs: float, seconds: float) -> list:
@@ -200,6 +239,7 @@ def senders(frames: list, fs: float, seconds: float) -> list:
             return sum(values) / len(values) if values else nan
 
         airtime = sum(f.end - f.start for f in fs_) / fs
+        retries = [f.retry_after_us for f in fs_ if f.retry_after_us is not None]
         out.append(Sender(
             name, len(fs_), Counter(f.header.type_name if f.header else "other" for f in fs_),
             sum(1 for f in fs_ if f.attempt and f.attempt > 1),
@@ -210,7 +250,9 @@ def senders(frames: list, fs: float, seconds: float) -> list:
             1 / math.sqrt(sum(w)) if w else nan,
             mean([q.deviation_run for q in qs]), mean([q.deviation_isolated for q in qs]),
             mean([f.power_db for f in fs_]),
-            Counter(name for f in fs_ for name in f.out_of_spec)))
+            Counter(name for f in fs_ for name in f.out_of_spec),
+            min([f.ifs_us for f in fs_ if f.ifs_us is not None], default=nan),
+            (min(retries, default=nan), max(retries, default=nan))))
     return sorted(out, key=lambda s: -s.frames)
 
 

@@ -362,7 +362,7 @@ FRAME_COLUMNS = ["frame_s", "end_s", "length", "fcs", "whitened", "fcs_ok", "typ
                  "crossing_rms_pct",
                  "crossing_max_pct", "deviation_mean_pct", "deviation_run_pct",
                  "deviation_isolated_pct", "deviation_p1_pct", "deviation_p99_pct",
-                 "preamble_octets", "out_of_spec", "sender"]
+                 "preamble_octets", "out_of_spec", "sender", "ifs_us", "ifs_min_us"]
 
 
 def _decode_frames(args: argparse.Namespace):
@@ -383,7 +383,8 @@ def _decode_frames(args: argparse.Namespace):
 SENDER_COLUMNS = ["sender", "frames", "types", "retries", "without_ack", "seq_skipped",
                   "seq_back", "octets", "airtime_s", "duty_cycle_pct", "carrier_ppm",
                   "symbol_ppm", "symbol_ppm_err", "deviation_run_pct", "deviation_isolated_pct",
-                  "power_db", "out_of_spec"]
+                  "power_db", "out_of_spec", "ifs_shortest_us", "retry_after_min_us",
+                  "retry_after_max_us"]
 
 
 def _number_or_blank(value: float, fmt: str) -> str:
@@ -405,7 +406,9 @@ def _cmd_senders(args: argparse.Namespace) -> int:
                     n(s.carrier_ppm, "%.2f"), n(s.symbol_ppm, "%.2f"), n(s.symbol_ppm_err, "%.2f"),
                     n(100 * s.deviation_run, "%.1f"), n(100 * s.deviation_isolated, "%.1f"),
                     n(s.power_db, "%.1f"),
-                    ";".join("%s %d" % kv for kv in sorted(s.out_of_spec.items()))])
+                    ";".join("%s %d" % kv for kv in sorted(s.out_of_spec.items())),
+                    n(s.ifs_shortest_us, "%.1f"), n(s.retry_after_us[0], "%.1f"),
+                    n(s.retry_after_us[1], "%.1f")])
     print("%d senders in %.1f s, %d frames with a good FCS" % (
         len(found), seconds, sum(s.frames for s in found)), file=sys.stderr)
     print("integrity %s" % _integrity(rec), file=sys.stderr)
@@ -445,7 +448,9 @@ def _cmd_frames(args: argparse.Namespace) -> int:
             "%.2f" % (100 * q.crossing_max)] + ["%.1f" % (100 * v) for v in (
                 q.deviation_mean, q.deviation_run, q.deviation_isolated, q.deviation_p1,
                 q.deviation_p99)] + ["%.2f" % q.preamble_octets]
-        row += [";".join(f.out_of_spec), f.sender]
+        row += [";".join(f.out_of_spec), f.sender,
+                "" if f.ifs_us is None else "%.1f" % f.ifs_us,
+                "" if f.ifs_min_us is None else "%.1f" % f.ifs_min_us]
         if args.hex:
             row.append(f.psdu.hex())
         w.writerow(row)

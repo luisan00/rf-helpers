@@ -209,6 +209,40 @@ class TestSenders(Base):
         self.assertAlmostEqual(b.symbol_ppm, 0.0, delta=3 * b.symbol_ppm_err + 0.5)
         self.assertLess(b.symbol_ppm_err, min(f.quality.symbol_ppm_err for f in mine))
 
+    def test_interframe_space(self):
+        """6.3.1: after B's frame and its Ack B waits LIFS (1 ms) before the next one, after
+        its short frame SIFS (1 ms too); a frame 0.5 ms after the Ack is too early."""
+        fc = 1 | 1 << 6 | 2 << 10 | 1 << 12 | 3 << 14     # short destination, B as source
+        short = fc.to_bytes(2, "little") + b"\x1e\x23\x00\xff\xff" + B
+        short = short + mac.crc16(short).to_bytes(2, "little")      # 17 octets, no AR
+        self.assertEqual(len(short), 17)
+        items = [(2, data_frame(7, b"a")), (1, ack_frame(7)),
+                 (0.5, data_frame(8, b"b")), (1, ack_frame(8)),        # too early
+                 (3, short), (1.2, data_frame(9, b"c")), (1, ack_frame(9))]
+        res = self.decode(timeline(items))
+        f = res.frames
+        self.assertEqual([x.ifs_us is None for x in f], [True, True, False, True, False, False,
+                                                         True])
+        self.assertAlmostEqual(f[4].ifs_us, 3000.0, delta=2.0)
+        self.assertAlmostEqual(f[2].ifs_us, 500.0, delta=2.0)
+        self.assertEqual((f[2].ifs_min_us, f[5].ifs_min_us), (1000.0, 1000.0))
+        self.assertAlmostEqual(f[5].ifs_us, 1200.0, delta=2.0)
+        self.assertEqual(f[4].sender, "12:11:10:0f:0e:0d:0c:0b")
+        self.assertEqual([x.out_of_spec for x in f if x.ifs_us is not None], [["IFS"], [], []])
+        got = {s.name: s for s in frames.senders(f, FS, 1.0)}["12:11:10:0f:0e:0d:0c:0b"]
+        self.assertAlmostEqual(got.ifs_shortest_us, 500.0, delta=2.0)
+        self.assertEqual(got.out_of_spec, {"IFS": 1})
+
+    def test_ifs_values(self):
+        """SIFS and LIFS: 12 and 40 symbols, at least aTurnaroundTime (1 ms in symbols)."""
+        self.assertEqual(frames.ifs_us(18, 200e3), 1000.0)
+        self.assertEqual(frames.ifs_us(19, 200e3), 1000.0)
+        self.assertAlmostEqual(frames.ifs_us(19, 25e3), 1600.0)          # 40 symbols of 40 us
+        self.assertAlmostEqual(frames.ifs_us(18, 25e3), 1000.0)
+        self.assertAlmostEqual(frames.ifs_us(18, 150e3), 1000.0)          # 150 symbols
+        self.assertAlmostEqual(frames.ifs_us(18, 37.5e3), 38 / 37.5e3 * 1e6)   # 37.5, rounded up
+        self.assertAlmostEqual(frames.ifs_us(19, 37.5e3), 40 / 37.5e3 * 1e6)
+
     def test_short_addresses_and_unknown(self):
         fc = 1 | 1 << 6 | 2 << 10 | 1 << 12 | 2 << 14
         body = fc.to_bytes(2, "little") + b"\x05\x23\x00\xff\xff\x34\x12" + b"hi"
