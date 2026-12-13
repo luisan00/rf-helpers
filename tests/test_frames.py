@@ -7,45 +7,51 @@ import io
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 
 import numpy as np
 
 from rf_helpers import frames, mac
 from rf_helpers.cli import main
 from rf_helpers.sigmf import Recording
+from rf_helpers.sunfsk import Quality
 
 from .synth import cpfsk, ppdu_bits, write
 
 FS, FC, CH = 4e6, 865.725e6, 865.225e6
 
 
-def data_frame(seq, payload, fcs_16=True):
+A, B = bytes(range(1, 9)), bytes(range(11, 19))     # two extended addresses
+
+
+def data_frame(seq, payload, fcs_16=True, src=B, dst=A):
     """A data frame with AR, PAN ID compression and extended addresses, as RIOT sends."""
     fc = 1 | 1 << 5 | 1 << 6 | 3 << 10 | 1 << 12 | 3 << 14
-    body = fc.to_bytes(2, "little") + bytes([seq]) + b"\x23\x00" + bytes(range(1, 9)) + \
-        bytes(range(11, 19)) + payload
+    body = fc.to_bytes(2, "little") + bytes([seq]) + b"\x23\x00" + dst + src + payload
     n = 2 if fcs_16 else 4
     return body + (mac.crc16(body) if fcs_16 else mac.crc32(body)).to_bytes(n, "little")
 
 
 def scene(psdus, rate=200e3, h=1.0, whiten=True, fcs_16=True, ppm=0.0, seed=3,
-          corrupt=None, gap_ms=2.0):
+          corrupt=None, gap_ms=2.0, carrier_ppm=None, dev_scale=1.0, jitter=0.0, preamble=8):
     """The frames one after the other, gap_ms apart and after as much quiet, from a sender
-    ppm fast."""
+    ppm fast (its carrier carrier_ppm off when given), with dev_scale times the deviation
+    and edges moved by jitter periods rms."""
     rng = np.random.default_rng(seed)
     T = FS / rate
     period = T / (1 + ppm * 1e-6)
     parts, t = [], gap_ms * 1e-3 * FS
     for i, p in enumerate(psdus):
-        bits = ppdu_bits(0, 8, rng, psdu=p, whiten=whiten, fcs_16=fcs_16)
+        bits = ppdu_bits(0, preamble, rng, psdu=p, whiten=whiten, fcs_16=fcs_16)
         if corrupt == i:
             bits[-40] ^= 1                              # a bit of the FCS... or before it
         parts.append((t + 0.37, bits))
         t += len(bits) * period + gap_ms * 1e-3 * FS
     n = int(t)
     x = np.zeros(n, complex)
-    for t0, bits in parts:
-        x += cpfsk(n, FS, bits, t0, period, h * rate / 2, CH * ppm * 1e-6)
+    offset = CH * (ppm if carrier_ppm is None else carrier_ppm) * 1e-6
+    for i, (t0, bits) in enumerate(parts):
+        x += cpfsk(n, FS, bits, t0, period, dev_scale * h * rate / 2, offset, jitter, seed + i)
     x = 0.5 * x * np.exp(2j * np.pi * (CH - FC) * np.arange(n) / FS)
     return x + 0.01 * (rng.standard_normal(n) + 1j * rng.standard_normal(n)) / np.sqrt(2)
 
@@ -173,6 +179,69 @@ class TestLinks(Base):
         self.assertEqual(self.decode(x, ack_window_us=5000).frames[0].acked, True)
 
 
+class TestQuality(Base):
+    """The modulation of frames with known faults, against the limits of the standard."""
+
+    PSDUS = [data_frame(1, b"q" * 120), data_frame(2, b"r" * 120)]
+
+    def frames(self, rate=200e3, h=1.0, **kw):
+        return self.decode(scene(self.PSDUS, rate, h, **kw), rate, h,
+                           max_preamble_octets=80).frames
+
+    def test_clean(self):
+        for rate, h in ((200e3, 1.0), (50e3, 0.5)):
+            for f in self.frames(rate, h, ppm=12.0):
+                q = f.quality
+                self.assertAlmostEqual(q.symbol_ppm, 12.0, delta=max(1.5, 3 * q.symbol_ppm_err))
+                self.assertLess(q.symbol_ppm_err, 3.0)
+                self.assertLess(q.crossing_rms, 0.005)
+                self.assertAlmostEqual(q.deviation_run, 1.0, delta=0.03)
+                self.assertAlmostEqual(q.deviation_isolated, 1.0, delta=0.03)
+                self.assertEqual(q.preamble_octets, 8.0)
+                self.assertTrue(f.fcs_ok)
+                self.assertEqual(f.out_of_spec, [])
+
+    def test_out_of_the_standard(self):
+        cases = [(dict(dev_scale=0.6), "deviation"), (dict(dev_scale=1.4), "deviation"),
+                 (dict(jitter=0.2), "zero crossings"), (dict(carrier_ppm=60.0), "carrier"),
+                 (dict(ppm=900.0, carrier_ppm=0.0), "symbol rate"),
+                 (dict(preamble=3), "preamble"), (dict(preamble=70), "preamble")]
+        for kw, name in cases:
+            got = self.frames(**kw)
+            self.assertEqual(len(got), 2, kw)
+            self.assertEqual([f.out_of_spec for f in got], [[name], [name]], kw)
+            if name in ("symbol rate", "carrier"):
+                self.assertTrue(all(f.fcs_ok for f in got), kw)    # read on their own clock
+        # on the clock of its carrier the frame with the symbol clock 900 ppm off reads wrong
+        x = scene(self.PSDUS, ppm=900.0, carrier_ppm=0.0)
+        self.assertFalse(any(f.fcs_ok for f in self.decode(x, sender_clock=False).frames))
+        f = self.frames(dev_scale=0.6)[0].quality
+        self.assertAlmostEqual(f.deviation_run, 0.6, delta=0.03)
+        f = self.frames(jitter=0.05)[0]
+        self.assertAlmostEqual(f.quality.crossing_rms, 0.05, delta=0.01)
+        self.assertEqual(f.out_of_spec, [])
+
+    def test_deviation_rule(self):
+        """Either class of symbols out of 70..130 % is out of the standard."""
+        good = Quality(0.0, 1.0, 0.01, 0.03, 1.0, 1.0, 0.95, 0.8, 1.2, 5.0, 400, 0.0, 20.0)
+        d = frames.Decoded(0, 0.0, 0.0, 0.0, 10, True, True, 0.0, 50.0, b"", True, None,
+                           quality=good)
+        p = frames.Params(CH, 200e3, 1.0)
+        self.assertEqual(frames.out_of_spec(d, p), [])
+        for run, isolated in ((1.35, 1.0), (1.0, 0.65), (0.69, 0.69)):
+            d.quality = replace(good, deviation_run=run, deviation_isolated=isolated)
+            self.assertEqual(frames.out_of_spec(d, p), ["deviation"], (run, isolated))
+
+    def test_carrier_tolerance(self):
+        """20.6.3: 30 ppm for 50 ksymbol/s, index 1 at 915 MHz, and at most 50 ppm."""
+        self.assertAlmostEqual(frames.carrier_tolerance_ppm(50e3, 1.0, 915e6), 30.0)
+        self.assertAlmostEqual(frames.carrier_tolerance_ppm(50e3, 0.5, 865.225e6),
+                               30 * 0.5 * 915 / 865.225)
+        self.assertEqual(frames.carrier_tolerance_ppm(200e3, 1.0, 865.225e6), 50.0)
+        self.assertAlmostEqual(frames.carrier_tolerance_ppm(100e3, 0.5, 2450e6),
+                               40 * 2 * 0.5 * 915 / 2450)
+
+
 class TestCli(Base):
     def test_frames(self):
         psdus = [data_frame(7, b"ping"), data_frame(8, b"pong")]
@@ -194,6 +263,9 @@ class TestCli(Base):
         self.assertEqual([(r["acked"], r["attempt"], r["retry_after_us"]) for r in rows],
                          [("0", "1", ""), ("0", "1", "")])
         self.assertIn("2 frames asked for an Ack: 0 had it, 2 did not", err.getvalue())
+        self.assertEqual((r["preamble_octets"], r["out_of_spec"]), ("8.00", ""))
+        self.assertLess(abs(float(r["symbol_ppm"])), 15)
+        self.assertIn("modulation of 2 frames", err.getvalue())
 
 
 if __name__ == "__main__":

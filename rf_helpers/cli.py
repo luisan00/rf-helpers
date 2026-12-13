@@ -358,7 +358,10 @@ def _span(text: str) -> tuple:
 FRAME_COLUMNS = ["frame_s", "end_s", "length", "fcs", "whitened", "fcs_ok", "type", "version",
                  "seq", "ar", "pending", "dst_pan", "dst", "src_pan", "src", "header_octets",
                  "payload_octets", "sender_ppm", "power_db", "acked", "attempt",
-                 "retry_after_us", "acked_before"]
+                 "retry_after_us", "acked_before", "symbol_ppm", "symbol_ppm_err",
+                 "crossing_rms_pct", "crossing_max_pct", "deviation_mean_pct", "deviation_run_pct",
+                 "deviation_isolated_pct", "deviation_p1_pct", "deviation_p99_pct",
+                 "preamble_octets", "out_of_spec"]
 
 
 def _cmd_frames(args: argparse.Namespace) -> int:
@@ -397,6 +400,13 @@ def _cmd_frames(args: argparse.Namespace) -> int:
                 "" if f.acked is None else int(f.acked), "" if f.attempt is None else f.attempt,
                 "" if f.retry_after_us is None else "%.1f" % f.retry_after_us,
                 int(f.acked_before)]
+        q = f.quality
+        row += [""] * 10 if q is None else [
+            "%.2f" % q.symbol_ppm, "%.2f" % q.symbol_ppm_err, "%.2f" % (100 * q.crossing_rms),
+            "%.2f" % (100 * q.crossing_max)] + ["%.1f" % (100 * v) for v in (
+                q.deviation_mean, q.deviation_run, q.deviation_isolated, q.deviation_p1,
+                q.deviation_p99)] + ["%.2f" % q.preamble_octets]
+        row.append(";".join(f.out_of_spec))
         if args.hex:
             row.append(f.psdu.hex())
         w.writerow(row)
@@ -404,7 +414,7 @@ def _cmd_frames(args: argparse.Namespace) -> int:
     types = Counter(f.header.type_name if f.header else "other" for f in res.frames if f.fcs_ok)
     print("%d frames, %d with a good FCS (%s)" % (len(res.frames), good, ", ".join(
         "%s %d" % kv for kv in sorted(types.items())) or "none"), file=sys.stderr)
-    for line in _frames.summary(res.frames):
+    for line in _frames.summary(res.frames) + _frames.modulation_summary(res.frames, p):
         print(line, file=sys.stderr)
     _print_skipped(res.skipped)
     print("integrity %s" % _integrity(rec), file=sys.stderr)
@@ -678,7 +688,8 @@ def _parser() -> argparse.ArgumentParser:
                    help="longest preamble to search (default 32)")
     s.add_argument("--sfd", default="0x904E", help="SFD as sent (default 0x904E, uncoded)")
     s.add_argument("--no-sender-clock", action="store_true",
-                   help="read with the nominal symbol period, not the one of the sender")
+                   help="read with the nominal symbol period, not the one recovered from the "
+                   "frame")
     s.add_argument("--ack-window-us", type=float, default=3000.0,
                    help="longest time from the end of a frame to the start of its Ack "
                    "(default 3000 us; the standard leaves it to the implementation)")

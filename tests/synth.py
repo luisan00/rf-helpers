@@ -61,18 +61,22 @@ def ppdu_bits(length: int, preamble_octets: int, rng: np.random.Generator, *,
 
 
 def cpfsk(n: int, fs: float, bits: np.ndarray, t0: float, period: float, dev: float,
-          offset: float = 0.0) -> np.ndarray:
+          offset: float = 0.0, jitter: float = 0.0, seed: int = 0) -> np.ndarray:
     """n samples of continuous phase 2-FSK (1 is +dev) whose symbol k spans
     [t0 + k * period, t0 + (k + 1) * period) in samples, both possibly fractional, on a
-    carrier offset Hz from 0. The phase is integrated exactly across the fractional symbol
-    edges. Samples outside the PPDU are zero."""
+    carrier offset Hz from 0. jitter moves every edge by a normal amount of that many
+    periods (rms). The phase is integrated exactly across the fractional symbol edges.
+    Samples outside the PPDU are zero."""
     freq = np.where(bits > 0, dev, -dev) + offset
-    acc = np.concatenate(([0.0], np.cumsum(freq * period)))        # integral at each edge
+    edges = t0 + np.arange(len(bits) + 1) * period
+    if jitter:
+        edges[1:-1] += np.random.default_rng(seed).normal(0, jitter * period, len(bits) - 1)
+    acc = np.concatenate(([0.0], np.cumsum(freq * np.diff(edges))))  # integral at each edge
     t = np.arange(n, dtype=np.float64)
-    k = np.floor((t - t0) / period).astype(np.int64)
+    k = np.searchsorted(edges, t, side="right") - 1
     inside = (k >= 0) & (k < len(bits))
     kk = np.clip(k, 0, len(bits) - 1)
-    integral = acc[kk] + freq[kk] * (t - t0 - kk * period)
+    integral = acc[kk] + freq[kk] * (t - edges[kk])
     return np.where(inside, np.exp(2j * np.pi * integral / fs), 0)
 
 

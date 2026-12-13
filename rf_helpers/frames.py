@@ -2,8 +2,18 @@
 """Every frame of a recording, read whole: the PHR, the PSDU (de-whitened when the PHR says
 so), whether its FCS holds, and the fields of its MAC header (rf_helpers.mac).
 
-The bursts are found as for the Ack timing, and each one is decoded on its own symbol grid
-with the clock of its sender (the offset of its carrier), so long frames stay on the grid.
+The bursts are found as for the Ack timing, and each one is decoded on its own symbol grid:
+the symbol clock recovered from its zero crossings (sunfsk.quality), or the clock of its
+sender from the offset of its carrier when that fails, so long frames stay on the grid.
+
+The modulation of every frame is measured too (sunfsk.quality) and held against the limits
+of the standard: carrier frequency (20.6.3), symbol rate (20.6.5), frequency deviation
+(20.3.4.2), zero crossings (20.3.4.3) and preamble length (12.3.10). Frequencies and rates
+are against the clock of the SDR, so its own error is in them. Only what the measure can
+tell from the noise of the SDR is held against the limits: the symbol rate with three times
+its error, and the deviation of the symbols between equal ones and between unlike ones (the
+noise of single symbols can pass the limits of the eye mask while the transmitter does
+not).
 
 Then the frames are linked as 6.6.3.4 tells: a frame that asks for an Ack has one when the
 first Ack that starts within ack_window_us of its end has its sequence number (the standard
@@ -22,7 +32,8 @@ from . import bursts, mac
 from .channel import Channel
 from .progress import Progress
 from .sigmf import Recording
-from .sunfsk import SFD_UNCODED, Discriminator, Mode, decode, end_of_frame, psdu
+from .sunfsk import (PHR_SYMBOLS, QUALITY_WIDTH, SFD_SYMBOLS, SFD_UNCODED, Discriminator,
+                     Mode, Quality, decode, end_of_frame, psdu, quality)
 
 
 @dataclass
@@ -34,7 +45,7 @@ class Params:
     mod_index: float
     max_preamble_octets: int = 32           # longest preamble searched
     sfd: int = SFD_UNCODED
-    sender_clock: bool = True               # read with the clock of the sender
+    sender_clock: bool = True               # read on the recovered clock of the sender
     ack_window_us: float = 3000.0           # from the end of a frame to the start of its Ack
     retry_window_s: float = 1.0             # from one try of a frame to the next
 
@@ -60,6 +71,8 @@ class Decoded:
     attempt: int | None = None    # 1 for the first try of a frame, 2 for the first retry...
     retry_after_us: float | None = None     # from the end of the try before
     acked_before: bool = False    # a try before it had its Ack on the air
+    quality: Quality | None = None
+    out_of_spec: list = field(default_factory=list)     # limits of the standard not met
 
     @property
     def asks_ack(self) -> bool:
@@ -80,6 +93,8 @@ def decode_all(rec: Recording, p: Params, progress: Progress | None = None) -> R
     found, _ = bursts.detect(rec, bp, progress)
     res = Result([])
     discs: dict = {}
+    wide: dict = {}
+    cut = min(QUALITY_WIDTH * (mode.deviation + mode.symbol_rate), 0.45 * rec.sample_rate)
     for b in found:
         if b.truncated:
             res.skipped["cut by the start or end of a run"] += 1
@@ -98,13 +113,78 @@ def decode_all(rec: Recording, p: Params, progress: Progress | None = None) -> R
         if end > rec.runs[b.run].end:
             res.skipped["cut by the end of a run"] += 1
             continue
-        data = psdu(dm, frame, ppm)
-        res.frames.append(Decoded(b.run, b.start, frame.sfd, end, frame.length, frame.fcs_16,
-                                  frame.whitened, ppm, b.power_db, data,
-                                  mac.fcs_ok(data, frame.fcs_16),
-                                  mac.parse(data, frame.fcs_16)))
+        if b.run not in wide:
+            wide[b.run] = Discriminator(Channel(rec, rec.runs[b.run], p.channel), mode, cut)
+        q = quality(wide[b.run], frame, ppm)
+        if p.sender_clock and q is not None:
+            data = psdu(dm, frame, sfd=q.sfd, period=q.period)
+            end = q.sfd + (SFD_SYMBOLS + PHR_SYMBOLS + 8 * frame.length) * q.period
+        else:
+            data = psdu(dm, frame, ppm)
+        d = Decoded(b.run, b.start, frame.sfd, end, frame.length, frame.fcs_16, frame.whitened,
+                    ppm, b.power_db, data, mac.fcs_ok(data, frame.fcs_16),
+                    mac.parse(data, frame.fcs_16), quality=q)
+        d.out_of_spec = out_of_spec(d, p)
+        res.frames.append(d)
     link(res.frames, rec.sample_rate, p)
     return res
+
+
+def carrier_tolerance_ppm(rate: float, h: float, channel: float) -> float:
+    """The tolerance of the carrier frequency of 20.6.3: T0 R h F0 / (R0 h0 F), at most
+    50 ppm, with R0 50 ksymbol/s, h0 1, F0 915 MHz and T0 30 ppm (40 ppm at 2450 MHz)."""
+    t0 = 40.0 if 2400e6 <= channel <= 2483.5e6 else 30.0
+    return min(t0 * (rate / 1e3) * h * 915.0 / (50.0 * 1.0 * channel / 1e6), 50.0)
+
+
+def out_of_spec(d: Decoded, p: Params) -> list:
+    """The limits of the standard a frame does not meet."""
+    out = []
+    if abs(d.sender_ppm) > carrier_tolerance_ppm(p.symbol_rate, p.mod_index, p.channel):
+        out.append("carrier")
+    q = d.quality
+    if q is None:
+        return out
+    if abs(q.symbol_ppm) - 3 * q.symbol_ppm_err > 300:
+        out.append("symbol rate")
+    devs = [v for v in (q.deviation_run, q.deviation_isolated) if not math.isnan(v)]
+    if any(v < 0.70 or v > 1.30 for v in devs):
+        out.append("deviation")
+    if q.crossing_rms > 0.125:
+        out.append("zero crossings")
+    if not 4 <= round(q.preamble_octets) <= 64:
+        out.append("preamble")
+    return out
+
+
+def modulation_summary(frames: list, p: Params) -> list:
+    """What the summary of rfh frames says about the modulation."""
+    qs = [f.quality for f in frames if f.quality is not None]
+    if not qs:
+        return []
+
+    def span(values, scale=1.0, fmt="%.1f"):
+        return (fmt + ".." + fmt) % (min(values) * scale, max(values) * scale)
+
+    def known(values):
+        return [v for v in values if not math.isnan(v)] or [float("nan")]
+
+    out = ["modulation of %d frames, against the clock of the SDR: carrier %s ppm (%.0f allowed, "
+           "20.6.3), symbol rate %s ppm (300, 20.6.5), deviation between equal symbols %s %% "
+           "of fdev and of isolated ones %s %% (70..130, 20.3.4.2), zero crossings up to %.1f %% "
+           "rms of Ts (12.5, 20.3.4.3), preamble %s octets (4..64, 12.3.10)" % (
+               len(qs), span([f.sender_ppm for f in frames if f.quality is not None]),
+               carrier_tolerance_ppm(p.symbol_rate, p.mod_index, p.channel),
+               span([q.symbol_ppm for q in qs]),
+               span(known([q.deviation_run for q in qs]), 100, "%.0f"),
+               span(known([q.deviation_isolated for q in qs]), 100, "%.0f"),
+               100 * max(q.crossing_rms for q in qs),
+               span([q.preamble_octets for q in qs]))]
+    bad = Counter(name for f in frames for name in f.out_of_spec)
+    if bad:
+        out.append("out of the standard: %s"
+                   % ", ".join("%s %d" % kv for kv in sorted(bad.items())))
+    return out
 
 
 def link(frames: list, fs: float, p: Params) -> None:

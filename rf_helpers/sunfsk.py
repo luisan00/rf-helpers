@@ -11,6 +11,16 @@ guessed: times are anchored on the SFD.
 The PSDU is read on the same grid with the symbol period of the sender, and de-whitened
 with the PN9 of 17.2.3 when the PHR says it was whitened (20.4).
 
+quality() measures the modulation of a frame as 20.3.4 does on the eye diagram: the zero
+crossings between unlike symbols give the recovered symbol clock and their spread, and the
+mean frequency over the window of the mask of Figure 20-8 (12.5 % of the recovered symbol
+period either side of its centre) gives the deviation of each symbol. It wants a
+discriminator twice as wide as the signal (QUALITY_WIDTH), so the filter does not shape what
+is measured. What the SDR adds (noise, phase noise of its oscillator) is in the measure of
+each symbol, so the deviation is summed up over classes of symbols: those between two equal
+ones (the deviation the transmitter is set to), those between two unlike ones (what its
+filter leaves of an isolated symbol), and the 1st and 99th percentiles of all.
+
 Times are fractional sample indexes of the dataset file.
 """
 
@@ -215,16 +225,105 @@ def pn9(n: int) -> np.ndarray:
     return out
 
 
-def psdu(dm: Discriminator, frame: Frame, ppm: float = 0.0) -> bytes:
+def psdu(dm: Discriminator, frame: Frame, ppm: float = 0.0, sfd: float | None = None,
+         period: float | None = None) -> bytes:
     """The octets of the PSDU after the PHR, FCS included, read with the symbols of a sender
-    whose clock is ppm fast and de-whitened when the PHR says so. Each octet is sent least
-    significant bit first."""
-    T = dm.T * (1 - ppm * 1e-6)
+    whose clock is ppm fast, or on the grid of a recovered SFD and period (see quality),
+    and de-whitened when the PHR says so. Each octet is sent least significant bit first."""
+    T = period or dm.T * (1 - ppm * 1e-6)
     fc = frame.carrier_hz if np.isfinite(frame.carrier_hz) else frame.grid.carrier_hz
-    t0 = frame.sfd + (SFD_SYMBOLS + PHR_SYMBOLS) * T
+    t0 = (frame.sfd if sfd is None else sfd) + (SFD_SYMBOLS + PHR_SYMBOLS) * T
     bits = symbols(dm, t0, 8 * frame.length, fc, T) ^ np.uint8(frame.inverted)
     if frame.whitened:
         bits ^= pn9(len(bits))
     if not len(bits):
         return b""
     return np.packbits(bits.reshape(-1, 8), axis=1, bitorder="little").tobytes()
+
+
+QUALITY_WIDTH = 2.0             # cutoff of the discriminator of quality(), in deviation + rate
+
+
+@dataclass
+class Quality:
+    """The modulation of a frame. Shares are of the symbol period Ts and of the nominal
+    deviation fdev; times and rates are against the clock of the SDR."""
+
+    symbol_ppm: float           # symbol rate against nominal, positive when faster
+    symbol_ppm_err: float       # its standard error, from the spread of the crossings
+    crossing_rms: float         # zero crossings around the recovered edges (20.3.4.3)
+    crossing_max: float
+    deviation_mean: float       # |frequency| in the window of the mask (20.3.4.2), of all
+    deviation_run: float        # of the symbols between two equal ones
+    deviation_isolated: float   # of the symbols between two unlike ones
+    deviation_p1: float         # percentiles of all, with what the SDR adds
+    deviation_p99: float
+    preamble_octets: float      # symbols from the first preamble symbol seen to the SFD / 8
+    symbols: int
+    sfd: float                  # start of the SFD on the recovered grid
+    period: float               # recovered symbol period, in samples
+
+
+def _on_grid(cg: np.ndarray, t: float, start: float, period: float, k: np.ndarray,
+             a: float, b: float) -> np.ndarray:
+    """Mean of g over [a, b) of each symbol k of the grid (shares of the period), from its
+    cumulative sum cg whose index 0 is at time t."""
+    lo = np.clip(np.round(start + period * (k + a) - t).astype(int), 0, len(cg) - 2)
+    hi = np.clip(np.round(start + period * (k + b) - t).astype(int), lo + 1, len(cg) - 1)
+    return (cg[hi] - cg[lo]) / (hi - lo)
+
+
+def _crossings(g: np.ndarray, t: float, start: float, period: float, bits: np.ndarray):
+    """Times of the zero crossings of g between unlike symbols of the grid, with the index
+    of the symbol after each one."""
+    ks, ts = [], []
+    half = period / 2
+    for k in np.flatnonzero(bits[1:] != bits[:-1]) + 1:
+        tb = start + k * period - t
+        lo, hi = max(0, int(tb - half)), min(len(g) - 1, int(tb + half) + 1)
+        sign = np.signbit(g[lo:hi + 1])
+        ch = np.flatnonzero(sign[1:] != sign[:-1])
+        if not len(ch):
+            continue
+        j = lo + int(ch[np.argmin(np.abs(lo + ch + 0.5 - tb))])
+        ks.append(k)
+        ts.append(t + j + g[j] / (g[j] - g[j + 1]))
+    return np.array(ks, float), np.array(ts)
+
+
+def quality(dm: Discriminator, frame: Frame, ppm: float = 0.0) -> Quality | None:
+    """The modulation of a frame read on dm, a discriminator QUALITY_WIDTH times as wide as
+    the signal, from its first preamble symbol seen to its last symbol; ppm is the clock of
+    the sender (from its carrier), to start from. The symbol clock is fitted first on the
+    SHR and the PHR, short enough for any clock the standard allows (300 ppm, 20.6.5), then
+    twice on the whole frame. None when too few edges are found."""
+    period = dm.T * (1 - ppm * 1e-6)
+    start = frame.grid.first
+    pre = int(round((frame.sfd - start) / period))
+    n = pre + SFD_SYMBOLS + PHR_SYMBOLS + 8 * frame.length
+    fc = frame.carrier_hz if np.isfinite(frame.carrier_hz) else frame.grid.carrier_hz
+    a = int(start - 2 * period)
+    f, t = dm.freq(a, int(start + (n + 2) * period * 1.001) + 2)
+    g = f - fc
+    cg = np.concatenate(([0.0], np.cumsum(g)))
+    ks = ts = None
+    for count in (min(n, pre + SFD_SYMBOLS + PHR_SYMBOLS), n, n):
+        bits = (_on_grid(cg, t, start, period, np.arange(count), 0.25, 0.75) > 0)
+        ks, ts = _crossings(g, t, start, period, bits.astype(np.uint8))
+        if len(ks) < 16:
+            return None
+        period, start = np.polyfit(ks, ts, 1)
+    (period, start), cov = np.polyfit(ks, ts, 1, cov=True)
+    resid = ts - (start + period * ks)
+    k = np.arange(2, n - 1)                                 # the first two may still ramp
+    dev = np.abs(_on_grid(cg, t, start, period, k, 0.375, 0.625)) / dm.mode.deviation
+    same = (bits[k - 1] == bits[k]).astype(int) + (bits[k + 1] == bits[k])
+    nan = float("nan")
+    run = float(dev[same == 2].mean()) if (same == 2).any() else nan
+    isolated = float(dev[same == 0].mean()) if (same == 0).any() else nan
+    p1, p99 = np.percentile(dev, [1, 99])
+    return Quality((dm.T / period - 1) * 1e6, float(np.sqrt(cov[0, 0]) / period * 1e6),
+                   float(np.sqrt(np.mean(resid ** 2)) / period),
+                   float(np.max(np.abs(resid)) / period), float(dev.mean()), run, isolated,
+                   float(p1), float(p99), pre / 8, n, float(start + pre * period),
+                   float(period))
