@@ -5,7 +5,6 @@ import csv
 import os
 import tempfile
 import threading
-import time
 import unittest
 
 import numpy as np
@@ -223,24 +222,24 @@ class TestLiveAck(unittest.TestCase):
 
     def test_behind(self):
         """When the measurement falls behind, blocks are left out and not crossed."""
-        a = LiveAck(FS, FC, self.PARAMS, backlog_s=0.05)
-        seen, go = [], threading.Event()
+        a = LiveAck(FS, FC, self.PARAMS, backlog_s=0.05)     # 200000 samples may wait
+        seen, busy, go = [], threading.Event(), threading.Event()
 
         def slow(x, index, cut):
+            busy.set()
             go.wait(10)
-            seen.append(cut)
+            seen.append((len(x), cut))
 
         a._stream.feed = slow
-        for _ in range(10):
-            a.feed(0, np.zeros(100_000, np.complex64))       # 25 ms each
-        time.sleep(0.05)
-        a.feed(0, np.zeros(1000, np.complex64))
+        a.feed(0, np.zeros(1000, np.complex64))             # the measurement takes it
+        self.assertTrue(busy.wait(10))
+        a.feed(0, np.zeros(150_000, np.complex64))          # it waits
+        a.feed(0, np.zeros(100_000, np.complex64))          # no room: left out
+        a.feed(0, np.zeros(40_000, np.complex64))           # fits again, after a gap
         go.set()
         a.close()
-        s = a.snapshot()
-        self.assertGreater(s.behind_s, 0.1)
-        self.assertTrue(seen[-1])                             # the block after them
-        self.assertEqual(seen.count(True), 1)
+        self.assertAlmostEqual(a.snapshot().behind_s, 100_000 / FS)
+        self.assertEqual(seen, [(1000, False), (150_000, False), (40_000, True)])
 
 
 if __name__ == "__main__":
