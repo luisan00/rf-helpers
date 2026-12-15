@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """Bursts (frames) found in the power envelope of a recording.
 

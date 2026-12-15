@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """Recording from any SDR that SoapySDR supports, to a SigMF recording.
 

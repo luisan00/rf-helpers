@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """SUN FSK (IEEE 802.15.4 clause 20, MR-FSK): the symbol grid, the SFD, the PHR and the
 PSDU of a burst, for 2-FSK without FEC (one bit per symbol).

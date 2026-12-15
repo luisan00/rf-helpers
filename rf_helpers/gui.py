@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """A light graphical interface, pyqtgraph on Qt, in the spirit of the Qt sinks of GNU Radio.
 

@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """What a live display shows while an SDR streams: the spectrum (averaged, and its peak
 hold), the lines of a waterfall and the power envelope of the last milliseconds. A trigger,

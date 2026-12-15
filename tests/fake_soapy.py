@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """A stand-in for the SoapySDR module: one device that streams a given signal, with
 overflows, lost samples, timeouts and errors where a test asks for them."""

@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """Measuring live on samples from another program, with a simulated exporter: raw I and Q in
 datagrams, as the IQ exporter of SDR++ sends them."""

@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """The samples of one gapless run of a recording, ready for analysis: the DC offset of the
 run removed (the spike of direct conversion receivers) and, optionally, a channel moved to

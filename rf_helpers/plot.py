@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """Figures of what rfh measures: the power envelope of a recording, the Ack timing of
 exchanges and the delays of CSMA-CA after busy windows (with the model of 6.3.2.1).

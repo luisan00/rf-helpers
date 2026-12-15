@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """CSMA-CA seen on the air, against the unslotted algorithm of IEEE 802.15.4 6.3.2.1.
 

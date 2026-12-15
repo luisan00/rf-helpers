@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """Every frame of a recording, read whole: the PHR, the PSDU (de-whitened when the PHR says
 so), whether its FCS holds, and the fields of its MAC header (rf_helpers.mac).

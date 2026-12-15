@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """FCS, data whitening and MAC header, against the examples of IEEE 802.15.4 and frames of
 known content."""

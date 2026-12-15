@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """Ack timing of SUN FSK exchanges, with the reference of IEEE 802.15.4 11.2.3: from the
 trailing edge of the last symbol of a frame to the leading edge of the first symbol of its

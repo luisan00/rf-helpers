@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """The MAC frame of IEEE 802.15.4 in a PSDU: its FCS (7.2.11) and the fields of its header
 (7.2), to tell frames apart: type, sequence number, acknowledgment request, addresses.

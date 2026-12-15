@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Luis A. Ruiz <luisan00@hotmail.com>
 # SPDX-License-Identifier: LGPL-2.1-only
 """CSMA-CA: windows and frames, the model of 6.3.2.1 and the fit of its constant."""
 
